@@ -31,6 +31,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify Source Tag
         if: github.event_name != 'pull_request'
@@ -41,6 +42,12 @@ jobs:
             exit 1
           }
           TAG="v$(python3 scripts/version.py)"
+          # A tag push reaches GitHub through the Gitea mirror, which can lag the webhook.
+          for attempt in $(seq 1 60); do
+            git rev-parse "$TAG^{commit}" >/dev/null 2>&1 && break
+            echo "Waiting for $TAG on GitHub (attempt $attempt)"
+            git fetch --no-tags origin "+refs/tags/$TAG:refs/tags/$TAG" 2>/dev/null || sleep 10
+          done
           test "$(git rev-parse "$TAG^{commit}")" = "$GITHUB_SHA" || {
             echo 'Push the VERSION.json release tag from Gitea before running a release.' >&2
             exit 1
@@ -226,6 +233,40 @@ jobs:
           gzip -n "dist/Resona-Docker-$STEM-linux-amd64.tar"
           cd dist
           sha256sum "Resona-Docker-$STEM-linux-amd64.tar.gz" > "Resona-Docker-$STEM-linux-amd64.tar.gz.sha256"
+      - name: Smoke Test Runtime Image
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          STEM: ${{ needs.prepare.outputs.stem }}
+        run: |
+          python3 - <<'PY'
+          import wave
+          with wave.open('/tmp/fixture.wav', 'wb') as audio:
+              audio.setnchannels(1)
+              audio.setsampwidth(2)
+              audio.setframerate(44100)
+              audio.writeframes(b'\x00\x00' * 8820)
+          PY
+          printf ';FFMETADATA1\ntitle=smoke\n' > /tmp/fixture.txt
+          docker load --input "dist/Resona-Docker-$STEM-linux-amd64.tar"
+          IMAGE_TAG="$IMAGE:$TAG-amd64"
+          docker run --rm -v /tmp:/smoke:ro --entrypoint sh "$IMAGE_TAG" -c '
+            FORMAT=$(ffprobe -v error -show_entries format=format_name -of default=nw=1 /smoke/fixture.wav)
+            [ "$FORMAT" = "format_name=wav" ] || { echo "ffprobe fixture failed: $FORMAT" >&2; exit 1; }
+            ffmpeg -v error -nostdin -y -i /smoke/fixture.wav -f ffmetadata -i /smoke/fixture.txt \
+              -map 0 -c copy -map_metadata 1 -map_metadata 0 /tmp/remux.wav
+            case "$(ffprobe -v error -show_entries format_tags=title -of default=nw=1 /tmp/remux.wav)" in
+              *smoke*) ;;
+              *) echo "ffmpeg remux lost the title tag" >&2; exit 1 ;;
+            esac'
+          docker run -d --name resona-smoke -p 18080:8080 "$IMAGE_TAG"
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/healthz; then HEALTHY=1; break; fi
+            sleep 1
+          done
+          docker logs resona-smoke
+          docker rm -f resona-smoke
+          test "${HEALTHY:-}" = 1
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: Resona-Docker-amd64
@@ -248,6 +289,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v8.0.2
         with:
