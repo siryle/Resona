@@ -14,6 +14,7 @@ import shutil
 import urllib.error
 import zipfile
 from pathlib import Path
+from urllib.parse import urlencode
 from version import ROOT, stem, version, ios_source_digest, macos_source_digest
 
 
@@ -181,7 +182,18 @@ def get_release(api):
         return None
 
 
-def prepare(api, commit, ref_type, ref_name, publish_release=True):
+def duplicate_push(api, commit, tag, run_id):
+    current = api.request("GET", f"/actions/runs/{run_id}")
+    # An explicit rerun is a recovery action, even if the original run was a duplicate.
+    if current["run_attempt"] > 1:
+        return False
+    query = urlencode({"event": "push", "head_sha": commit, "per_page": 100})
+    runs = api.request("GET", f"/actions/workflows/{current['workflow_id']}/runs?{query}")
+    return any(run["id"] < int(run_id) and run["head_sha"] == commit and run["head_branch"] == tag
+               and run["event"] == "push" for run in runs["workflow_runs"])
+
+
+def prepare(api, commit, ref_type, ref_name, publish_release=True, run_id=None):
     tag = "v" + stem()
     if ref_type == "tag" and ref_name != tag:
         raise ValueError("Release tag differs from VERSION.json: " + ref_name)
@@ -189,9 +201,12 @@ def prepare(api, commit, ref_type, ref_name, publish_release=True):
     published = release is not None and not release["draft"]
     if published and release["target_commitish"] != commit:
         raise RuntimeError("Version was already published from another commit; bump VERSION.json")
+    duplicate = not published and run_id is not None and duplicate_push(api, commit, tag, run_id)
+    if duplicate:
+        print(f"Skipping duplicate push for {tag} ({commit}); use an explicit rerun to retry a failed release.")
     return {"tag": tag, "version": version()["version"], "build": str(version()["build"]), "stem": stem(),
             "image": "ghcr.io/" + api.repository.lower(),
-            "published": str(published).lower()}
+            "published": str(published).lower(), "skip": str(published or duplicate).lower()}
 
 
 def verify_docker(path):
@@ -303,7 +318,8 @@ def main():
     if args.prepare:
         api = GitHub(os.environ["GITHUB_REPOSITORY"])
         outputs = prepare(api, os.environ["GITHUB_SHA"], os.environ["GITHUB_REF_TYPE"], os.environ["GITHUB_REF_NAME"],
-                          publish_release=os.environ["GITHUB_EVENT_NAME"] != "pull_request")
+                          publish_release=os.environ["GITHUB_EVENT_NAME"] != "pull_request",
+                          run_id=os.environ["GITHUB_RUN_ID"] if os.environ["GITHUB_EVENT_NAME"] == "push" else None)
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             for key, value in outputs.items():
                 output.write(f"{key}={value}\n")

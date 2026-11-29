@@ -58,6 +58,54 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(outputs["published"], "false")
         self.assertEqual(api.writes, [])
 
+    def test_duplicate_push_skips_builds_but_first_run_and_explicit_reruns_build(self):
+        tag = "v" + release.stem()
+        api = FakeGitHub(True, exists=False)
+        original = api.request
+        runs = [
+            {"id": 10, "head_sha": "commit", "head_branch": tag, "event": "push", "conclusion": "failure"},
+            {"id": 11, "head_sha": "commit", "head_branch": tag, "event": "push", "conclusion": None},
+        ]
+        current = {"workflow_id": 42, "run_attempt": 1}
+
+        def request(method, path, data=None):
+            if path.startswith("/actions/runs/"):
+                return current
+            if path.startswith("/actions/workflows/42/runs?"):
+                return {"workflow_runs": runs}
+            return original(method, path, data)
+
+        with patch.object(api, "request", side_effect=request):
+            first = release.prepare(api, "commit", "tag", tag, run_id="10")
+            self.assertEqual(first["skip"], "false")
+            duplicate = release.prepare(api, "commit", "tag", tag, run_id="11")
+            self.assertEqual(duplicate["skip"], "true")
+            self.assertEqual(duplicate["published"], "false")
+            current["run_attempt"] = 2
+            self.assertEqual(release.prepare(api, "commit", "tag", tag, run_id="11")["skip"], "false")
+            self.assertEqual(release.prepare(api, "commit", "tag", tag)["skip"], "false")
+        self.assertEqual(api.writes, [])
+
+    def test_different_tags_commits_and_events_are_not_duplicate_pushes(self):
+        tag = "v" + release.stem()
+        api = FakeGitHub(True, exists=False)
+        original = api.request
+        runs = [
+            {"id": 1, "head_sha": "other", "head_branch": tag, "event": "push"},
+            {"id": 2, "head_sha": "commit", "head_branch": "v-other", "event": "push"},
+            {"id": 3, "head_sha": "commit", "head_branch": tag, "event": "workflow_dispatch"},
+        ]
+
+        def request(method, path, data=None):
+            if path.startswith("/actions/runs/"):
+                return {"workflow_id": 42, "run_attempt": 1}
+            if path.startswith("/actions/workflows/42/runs?"):
+                return {"workflow_runs": runs}
+            return original(method, path, data)
+
+        with patch.object(api, "request", side_effect=request):
+            self.assertEqual(release.prepare(api, "commit", "tag", tag, run_id="4")["skip"], "false")
+
     def test_only_unpublished_draft_assets_can_be_replaced(self):
         api = FakeGitHub(True, has_asset=True, matches=False)
         release.publish(api, "commit", [Path("test.ipa")])

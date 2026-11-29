@@ -277,17 +277,21 @@ Git 仓库仅保存源码及必要的资源、配置和文档。`artifacts/`、`
 需要交付新版本时，先按语义化版本更新版本源，并将构建号加一。纯文档修改不升级。未发布的开发构建可以替换；已发布的不同内容必须升级版本，禁止覆盖。发布重跑保留原版本与构建号，CI 校验已有附件的字节一致性。
 
 1. 先更新 `VERSION.json`，完成源码并运行测试。
-2. 提交源码与版本源，从版本源生成标签并一起推送到 Gitea：
+2. 提交源码与版本源，从版本源生成标签；先推送分支，确认 GitHub 镜像追平后再推送标签，避免同一次多引用推送触发并发镜像同步：
 
    ```sh
    TAG="v$(python3 scripts/version.py)"
    git tag "$TAG"
-   git push --atomic origin main "$TAG"
+   git push origin main
+   # 镜像尚未追平时，此命令不推送标签；稍后重新执行最后一行。
+   test "$(git ls-remote https://github.com/siryle/Resona.git refs/heads/main | cut -f1)" = "$(git rev-parse HEAD)" && git push origin "$TAG"
    ```
 
 3. Gitea 将源码和标签同步到公开的 GitHub 仓库。标签推送触发 `.github/workflows/clients.yml`，GitHub Actions 分别在 Linux、Windows、macOS runner 测试并构建所有客户端、服务端和 Docker 镜像，无需提交本地构建文件。
 4. 所有测试和构建成功后，CI 汇总并核对版本、Apple 源码摘要、可执行文件架构、Docker 版本及源码标签和 SHA-256，再将 amd64 镜像与镜像清单推送至 `ghcr.io/siryle/resona`。
 5. CI 创建 GitHub 草稿 Release，上传并回读核验所有安装包、服务端包、可供 `docker load` 的离线镜像包、镜像摘要与校验文件，成功后发布。已发布版本重跑会跳过构建发布；相同版本来自其他提交时拒绝发布，必须升级版本。
+
+同一工作流、版本标签与提交收到重复 `push` 事件时，只保留最早运行的完整构建，后续运行在准备阶段结束。GitHub 的历史列表仍可能显示两条记录。发布失败后可对原运行使用「Re-run failed jobs / Re-run all jobs」，或选择对应标签手动运行；这些明确的重试不会被重复推送检查拦截，且不递增版本号。
 
 Gitea 只负责源码与标签镜像，不执行发布工作流。版本标签必须从 Gitea 一起同步，避免后续镜像同步删除只存在于 GitHub 的标签。手动运行 GitHub 工作流重试时必须选择与 `VERSION.json` 匹配的版本标签。未发布草稿允许替换失败构建的附件，已发布附件不允许增加或覆盖。
 
