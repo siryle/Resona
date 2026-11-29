@@ -161,7 +161,7 @@ STRM 生成完成后歌曲即进入客户端音乐库，未探测歌曲先显示
 
 本地 API 使用 Telegram 的 API ID / Hash，通过 Go MTProto 直接接收文件，默认只监听 `127.0.0.1:8081`，无需映射额外端口。支持 HTTP / SOCKS5 代理、可选状态日志、按小时定期或手动清理超过 24 小时的下载缓存；清理保留登录会话、待处理消息和音乐收件目录。切换内置服务无需注销云端会话。请停用使用相同 Token 的其他音乐接收服务，避免重复接收。
 
-插件与本地服务均编译进 Go 服务端，所需协议源码已固定版本并纳入 `vendor/`。Docker 构建不再从 GitHub 拉取参考项目，也不需要 C++、CMake、TDLib 或额外服务进程；`GOPROXY=off GOSUMDB=off go build -mod=vendor` 可独立编译服务端。Docker 仍需预先具备基础镜像和 Alpine 运行包，本地 API 也可直接使用 Linux 服务端压缩包。内置服务仅实现 Resona 需要的 `getUpdates`、`getFile`、`sendMessage`，不作为通用 Telegram Bot API 替代品。
+插件与本地服务均编译进 Go 服务端，所需协议源码已固定版本并纳入 `vendor/`。Docker 构建不再从 GitHub 拉取参考项目，也不需要 C++、CMake、TDLib 或额外服务进程；`GOPROXY=off GOSUMDB=off go build -mod=vendor` 可独立编译服务端。Docker 构建需基础镜像和 Alpine 运行包，并按 `Dockerfile` 中固定版本与 SHA-256 从 ffmpeg.org 下载 FFmpeg 源码，只编译元数据、封面与标签重封装所需的音频组件；本地 API 也可直接使用 Linux 服务端压缩包。内置服务仅实现 Resona 需要的 `getUpdates`、`getFile`、`sendMessage`，不作为通用 Telegram Bot API 替代品。
 
 凭据保存在权限为 `0600` 的索引中，查询接口仅返回是否已配置；Token、API Hash、代理密码输入留空保留已有值。会话、待处理消息与文件引用也按私有文件存储。服务日志默认关闭，开启后仅记录连接与缓存状态。第三方来源与许可见 [THIRD_PARTY.md](THIRD_PARTY.md)，Resona 按 GPL-3.0 许可交付。
 

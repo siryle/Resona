@@ -114,6 +114,26 @@ v1.61.0 (BSD-3-Clause):
 - No C compiler, shared SQLite library, or separate database service is
   required. Audio and artwork remain filesystem resources.
 
+## FFmpeg runtime (server container)
+
+The container runs a purpose-built FFmpeg / FFprobe for metadata probing,
+cover art decoding and lossless tag remuxing only. Instead of the Alpine
+`ffmpeg` package, which links video codec libraries worth roughly 140 MB,
+`Dockerfile` compiles FFmpeg from a pinned source tarball with
+`--disable-everything` plus the audio decoders, demuxers, muxers and image
+codecs Resona needs:
+
+- Source: https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz
+- Version: 8.0.1
+- Tarball SHA-256:
+  `05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41`
+- License: LGPL-2.1-or-later. The build enables no GPL-only component.
+  `COPYING.LGPLv2.1` and the upstream `LICENSE.md` are shipped in the image as
+  `/usr/share/licenses/resona/FFMPEG-LGPL-2.1.txt` and
+  `/usr/share/licenses/resona/FFMPEG-LICENSE.txt`.
+- The image links against Alpine's `libssl3`, `libcrypto3` and `zlib` for
+  HTTPS sources and PNG cover art; those packages keep their own licenses.
+
 ## Android / Windows client
 
 The shared client in `clients/resona` uses unmodified Dart packages, pinned

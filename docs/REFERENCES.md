@@ -6,7 +6,7 @@
 - [amarnathcjd/gogram](https://github.com/amarnathcjd/gogram)：本地音乐接收的纯 Go MTProto 协议实现，固定版本源码随仓库交付，无需构建外部 Telegram Bot API / TDLib。
 - [MusicBrainz Web Service](https://musicbrainz.org/doc/MusicBrainz_API)：在线音乐元数据。请求串行限流，间隔至少 1.1 秒；标题和艺术家必须匹配，已知时长偏差不超过 5 秒，只补充缺失字段。
 - [Cover Art Archive](https://coverartarchive.org/)：匹配到正式发行版本后尝试获取封面，下载内容有大小和图片尺寸上限，缓存为 JPEG。
-- [FFmpeg / FFprobe](https://ffmpeg.org/)：音频标签读取和本地封面提取，作为容器系统工具调用。
+- [FFmpeg / FFprobe](https://ffmpeg.org/)：音频标签读取、本地封面提取和标签重封装，作为容器系统工具调用。容器内由 [Dockerfile](../Dockerfile) 从固定版本的 FFmpeg 源码构建仅含音频组件的 LGPL 版本，版本、校验值与许可文件见 `THIRD_PARTY.md`。
 - [LRCLIB API](https://lrclib.net/docs)：在线同步歌词及纯文本歌词。按标题、艺术家、专辑及时长匹配，串行限流并遵守 `Retry-After`，下载失败保留已有歌词。
 
 本项目未复制 Kumone 或 MoviePilot 主项目的源码或图像；移植的 Seed680 插件保留来源及许可声明。服务端采用 Go 标准库、已纳入仓库的 Go MTProto 协议源码、内嵌 HTML / CSS / JavaScript，客户端采用 Apple 系统框架。外部元数据及封面可能受各自的授权和服务条款约束。
