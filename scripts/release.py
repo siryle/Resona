@@ -56,7 +56,7 @@ def verify_ipa(path):
         offset += size
 
 
-def verify_server(path, arch):
+def verify_server(path):
     verify_checksum(path)
     with tarfile.open(path, "r:gz") as archive:
         if json.load(archive.extractfile("VERSION.json")) != version():
@@ -64,7 +64,7 @@ def verify_server(path, arch):
         if archive.extractfile("SQLITE-LICENSES.txt").read() != (ROOT / "docs/licenses/sqlite.txt").read_bytes():
             raise ValueError("Bundled SQLite notices differ from source")
         binary = archive.extractfile("resona").read()
-    if binary[:4] != b"\x7fELF" or struct.unpack_from("<H", binary, 18)[0] != {"amd64": 62, "arm64": 183}[arch]:
+    if binary[:4] != b"\x7fELF" or struct.unpack_from("<H", binary, 18)[0] != 62:
         raise ValueError("Server executable architecture mismatch")
     if (ROOT / "VERSION.json").read_bytes() not in binary:
         raise ValueError("Server executable does not embed the expected version")
@@ -235,9 +235,9 @@ def verify_all(directory, image_reference=False):
         f"Resona-Android-{stem()}.apk", f"Resona-Android-{stem()}-preview.apk"
     ):
         raise ValueError("Expected exactly one signed or preview Android APK")
-    servers = [directory / f"Resona-server-{stem()}-linux-{arch}.tar.gz" for arch in ("amd64", "arm64")]
-    docker = [directory / f"Resona-Docker-{stem()}-linux-{arch}.tar.gz" for arch in ("amd64", "arm64")]
-    files = [ipa, macos, windows, *android, *servers, *docker]
+    server = directory / f"Resona-server-{stem()}-linux-amd64.tar.gz"
+    docker = directory / f"Resona-Docker-{stem()}-linux-amd64.tar.gz"
+    files = [ipa, macos, windows, *android, server, docker]
     if image_reference:
         files.append(directory / f"Resona-Docker-{stem()}-images.txt")
     for path in files:
@@ -245,10 +245,8 @@ def verify_all(directory, image_reference=False):
     verify_ipa(ipa)
     verify_macos(macos)
     verify_windows(windows)
-    for path, arch in zip(servers, ("amd64", "arm64")):
-        verify_server(path, arch)
-    for path in docker:
-        verify_docker(path)
+    verify_server(server)
+    verify_docker(docker)
     return files + [path.with_suffix(path.suffix + ".sha256") for path in files]
 
 
@@ -264,7 +262,7 @@ def publish(api, commit, files):
                     "- macOS 14+: universal DMG, ad-hoc signed, not notarized.\n"
                     "- Android 7+: APK; a preview uses a development certificate.\n"
                     "- Windows 10/11: x64 EXE installer; upgrades an existing installation in place.\n"
-                    "- Linux server archives and Docker load archives: amd64 and arm64.\n"
+                    "- Linux server archive and Docker load archive: amd64.\n"
                     f"- Docker: `ghcr.io/{api.repository.lower()}:v{stem()}`; "
                     "the exact registry digest is in the Docker images.txt attachment.\n"
                     "- Every attachment has a SHA-256 checksum.\n",

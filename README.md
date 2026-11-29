@@ -30,7 +30,7 @@ Resona 是一个自托管音乐库：Go 服务端负责本地音乐的识别、�
 - 三端播放列表与统一播放模式按钮：顺序 / 列表循环 / 单曲循环 / 随机循环；全部音乐支持全部播放、随机播放、选择歌曲与加入播放列表，批量操作覆盖全部匹配结果。
 - 多平台无线与外部音频输出：iOS / macOS 原生客户端支持 AirPlay 2 投屏与蓝牙路由切换（macOS 支持 CoreAudio 枚举 USB DAC / 蓝牙设备并快速打开蓝牙设置）；Web 与 Docker 服务端支持浏览器音频输出 / 蓝牙设备切换与服务端 UPnP/DLNA 投屏；Windows 与 Android 客户端支持本机 WASAPI / 系统输出切换、蓝牙断连自动暂停以及 UPnP/DLNA 局域网投屏。
 - 全平台倍速播放：Web、iOS、macOS、Android 与 Windows 客户端均支持 0.5x–2.0x（每 0.1x 一档，共 16 档）倍速播放、保持音调并持久化倍速偏好；DLNA 投屏期间保持原速，切回本机播放后自动恢复所选倍速。
-- GitHub Actions 构建 Android、Windows、iOS、macOS 客户端，以及 Linux amd64 / arm64 服务端和 Docker 镜像；安装包、离线镜像包及 SHA-256 通过 GitHub Release 分发，多架构镜像发布至 GHCR。
+- GitHub Actions 构建 Android、Windows、iOS、macOS 客户端，以及 Linux amd64 服务端和 Docker 镜像；安装包、离线镜像包及 SHA-256 通过 GitHub Release 分发，镜像发布至 GHCR。
 
 ## Docker 部署
 
@@ -44,9 +44,9 @@ docker compose pull
 docker compose up -d
 ```
 
-Compose 默认使用公开的 `ghcr.io/siryle/resona:latest`，自动选择 Linux amd64 / arm64 架构。可通过 `RESONA_IMAGE=ghcr.io/siryle/resona:v<版本>-<构建号>` 固定版本，或使用 Release 中 `images.txt` 记录的镜像摘要。源码构建可执行 `docker compose up -d --build`。
+Compose 默认使用公开的 `ghcr.io/siryle/resona:latest`（Linux amd64）。可通过 `RESONA_IMAGE=ghcr.io/siryle/resona:v<版本>-<构建号>` 固定版本，或使用 Release 中 `images.txt` 记录的镜像摘要。源码构建可执行 `docker compose up -d --build`。
 
-离线部署时，从 GitHub Release 下载对应架构的 `Resona-Docker-<版本>-<构建号>-linux-<架构>.tar.gz` 和 `.sha256` 文件，先执行 `sha256sum -c <校验文件>`，再运行 `docker load --input <镜像包>`。将 `RESONA_IMAGE` 设为导入的 `ghcr.io/siryle/resona:v<版本>-<构建号>-<架构>` 后启动 Compose。
+离线部署时，从 GitHub Release 下载 `Resona-Docker-<版本>-<构建号>-linux-amd64.tar.gz` 和 `.sha256` 文件，先执行 `sha256sum -c <校验文件>`，再运行 `docker load --input <镜像包>`。将 `RESONA_IMAGE` 设为导入的 `ghcr.io/siryle/resona:v<版本>-<构建号>-amd64` 后启动 Compose。
 
 打开 `http://服务器地址:8080`，首次访问会显示管理员密码设置页面。服务启动日志会打印一次性初始化码，设置密码时需要填写；这个码不会通过未登录接口返回。默认用户名为 `admin`，密码至少 8 个字符；确认后自动登录。**不需要在 Compose 或环境变量里设置密码。**
 
@@ -259,7 +259,7 @@ RESONA_BROWSER_FIXTURE=1 go test ./internal/resona -run '^TestBrowserFixture$' -
 node scripts/test-web.cjs
 # 完成后创建 .build/browser-done 以结束 fixture。
 
-# 生成 Linux amd64 / arm64 服务端及 SHA-256
+# 生成 Linux amd64 服务端及 SHA-256
 python3 scripts/build-server.py
 
 # 核对 CI 汇总到 dist/ 的所有平台产物，不发布（需 7-Zip 或 macOS）
@@ -286,7 +286,7 @@ Git 仓库仅保存源码及必要的资源、配置和文档。`artifacts/`、`
    ```
 
 3. Gitea 将源码和标签同步到公开的 GitHub 仓库。标签推送触发 `.github/workflows/clients.yml`，GitHub Actions 分别在 Linux、Windows、macOS runner 测试并构建所有客户端、服务端和 Docker 镜像，无需提交本地构建文件。
-4. 所有测试和构建成功后，CI 汇总并核对版本、Apple 源码摘要、可执行文件架构、Docker 版本及源码标签和 SHA-256，再将 amd64 / arm64 镜像与多架构清单推送至 `ghcr.io/siryle/resona`。
+4. 所有测试和构建成功后，CI 汇总并核对版本、Apple 源码摘要、可执行文件架构、Docker 版本及源码标签和 SHA-256，再将 amd64 镜像与镜像清单推送至 `ghcr.io/siryle/resona`。
 5. CI 创建 GitHub 草稿 Release，上传并回读核验所有安装包、服务端包、可供 `docker load` 的离线镜像包、镜像摘要与校验文件，成功后发布。已发布版本重跑会跳过构建发布；相同版本来自其他提交时拒绝发布，必须升级版本。
 
 Gitea 只负责源码与标签镜像，不执行发布工作流。版本标签必须从 Gitea 一起同步，避免后续镜像同步删除只存在于 GitHub 的标签。手动运行 GitHub 工作流重试时必须选择与 `VERSION.json` 匹配的版本标签。未发布草稿允许替换失败构建的附件，已发布附件不允许增加或覆盖。

@@ -69,15 +69,15 @@ class ReleaseTests(unittest.TestCase):
             "io.resona.build": str(release.version()["build"]),
             "org.opencontainers.image.revision": "commit",
         }
-        valid = {"os": "linux", "architecture": "arm64", "config": {"Labels": labels}}
+        valid = {"os": "linux", "architecture": "amd64", "config": {"Labels": labels}}
         cases = [
             valid,
-            dict(valid, architecture="amd64"),
+            dict(valid, architecture="arm64"),
             dict(valid, config={"Labels": dict(labels, **{"io.resona.build": "0"})}),
             dict(valid, config={"Labels": dict(labels, **{"org.opencontainers.image.revision": "different"})}),
         ]
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", GITHUB_SHA="commit"):
-            path = Path(tmp) / f"Resona-Docker-{release.stem()}-linux-arm64.tar.gz"
+            path = Path(tmp) / f"Resona-Docker-{release.stem()}-linux-amd64.tar.gz"
             for index, config in enumerate(cases):
                 with tarfile.open(path, "w:gz") as archive:
                     for name, data in [
