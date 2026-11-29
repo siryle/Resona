@@ -36,7 +36,7 @@ RUN set -e; \
       --enable-parser=aac,aac_latm,ac3,dca,flac,mpegaudio,opus,vorbis \
       --enable-bsf=aac_adtstoasc,dca_core,extract_extradata,mov2textsub,text2movsub,truehd_core \
       --enable-filter=aformat,anull,aresample,crop,format,null,scale \
-      --enable-protocol=cache,crypto,file,http,https,pipe,tcp,tls; \
+      --enable-protocol=cache,crypto,file,http,https,pipe,tcp,tls,udp; \
     make -j"$(nproc)"; \
     make install; \
     mkdir -p /opt/ffmpeg/licenses; \
