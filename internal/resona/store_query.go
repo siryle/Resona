@@ -92,13 +92,16 @@ func (s *Store) queryTracks(ctx context.Context, query url.Values) ([]Track, int
 
 func (s *Store) queryAlbums(ctx context.Context, query url.Values) ([]Album, error) {
 	where, args := trackFilter(query)
-	rows, err := s.db.QueryContext(ctx, `WITH filtered AS (
- SELECT *,row_number() OVER (PARTITION BY album_id ORDER BY added_at DESC,id) AS rank,
- first_value(json_extract(data,'$.artwork')) OVER (
- PARTITION BY album_id ORDER BY (coalesce(json_extract(data,'$.artwork'),'')=''),added_at DESC,id) AS cover
- FROM tracks WHERE `+where+`)
- SELECT album_id,max(CASE WHEN rank=1 THEN data END),count(*),sum(duration),max(cover)
- FROM filtered GROUP BY album_id ORDER BY max(added_at) DESC,album_id`, args...)
+	// Pin per-album lookups to the album index; a library scan for each album is quadratic.
+	rows, err := s.db.QueryContext(ctx, `WITH filtered AS NOT MATERIALIZED (
+ SELECT album_id,added_at,id,data FROM tracks INDEXED BY tracks_album WHERE `+where+`)
+ SELECT album_id,
+ (SELECT data FROM filtered WHERE album_id=summary.album_id ORDER BY added_at DESC,id LIMIT 1),
+ tracks,duration,
+ (SELECT json_extract(data,'$.artwork') FROM filtered WHERE album_id=summary.album_id
+ AND coalesce(json_extract(data,'$.artwork'),'')<>'' ORDER BY added_at DESC,id LIMIT 1)
+ FROM (SELECT album_id,count(*) AS tracks,sum(duration) AS duration,max(added_at) AS latest
+ FROM tracks WHERE `+where+` GROUP BY album_id) AS summary ORDER BY latest DESC,album_id`, append(args, args...)...)
 	if err != nil {
 		return nil, err
 	}
