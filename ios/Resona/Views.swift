@@ -1094,6 +1094,7 @@ struct NowPlayingLyricsView: View {
     let activeLine: Int?
     let scrollRevision: Int
     let dragging: Bool
+    let onTap: () -> Void
     @State private var hasAlignedInitial = false
 
     private var scrollTrigger: NowPlayingLyricsTrigger {
@@ -1103,20 +1104,25 @@ struct NowPlayingLyricsView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .center, spacing: 22) {
                     if lyrics.isEmpty {
                         Text(plainLyrics.isEmpty ? "纯粹聆听，也是共鸣。\n暂无歌词" : plainLyrics)
                             .font(.title2).foregroundStyle(Theme.muted).lineSpacing(12).padding(.top, 40)
+                            .multilineTextAlignment(.center)
                     }
                     ForEach(lyrics) { line in
                         Text(line.text)
                             .font(.system(size: activeLine == line.id ? 22 : 19, weight: activeLine == line.id ? .semibold : .regular))
                             .foregroundStyle(activeLine == line.id ? Theme.ink : Theme.muted.opacity(0.68))
-                            .multilineTextAlignment(.leading)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity)
                             .id(line.id)
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 30)
+                }.frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 30)
             }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onTap)
+            .accessibilityAction(named: Text("返回唱片")) { onTap() }
             .onDisappear { hasAlignedInitial = false }
             .task(id: scrollTrigger) {
                 await Task.yield()
@@ -1189,13 +1195,26 @@ struct NowPlayingView: View {
                                     plainLyrics: player.plainLyrics,
                                     activeLine: activeLine,
                                     scrollRevision: lyricsScrollRevision,
-                                    dragging: dragging
+                                    dragging: dragging,
+                                    onTap: { withAnimation(.easeInOut(duration: 0.2)) { showLyrics = false } }
                                 )
                                 .id(track.id)
                             } else {
                                 PlaybackRecord(playing: player.playing) {
                                     Artwork(path: track.artwork, radius: 0)
                                 }
+                                .contentShape(Rectangle())
+                                .simultaneousGesture(
+                                    DragGesture(minimumDistance: 24).onEnded { value in
+                                        switch PlayerModel.swipeDirection(for: value.translation) {
+                                        case .next: player.next()
+                                        case .previous: player.previous()
+                                        case nil: break
+                                        }
+                                    }
+                                )
+                                .accessibilityAction(named: Text("下一首")) { player.next() }
+                                .accessibilityAction(named: Text("上一首")) { player.previous() }
                                 .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { showLyrics = true } }
                             }
                         }
@@ -1216,6 +1235,11 @@ struct NowPlayingView: View {
                                     .foregroundStyle(favorite.favorite ? Theme.accent : Theme.secondary)
                                     .font(.title3).frame(width: 44, height: 44)
                             }.accessibilityLabel(favorite.favorite ? "取消收藏" : "收藏")
+                            PlaybackSpeedChip(player: player) {
+                                withAnimation(.spring(response: 0.24, dampingFraction: 0.9)) {
+                                    showSpeedOverlay.toggle()
+                                }
+                            }
                         }
                         VStack(spacing: 8) {
                             Slider(value: Binding(get: { displayedPosition }, set: { seekValue = $0 }),
@@ -1227,7 +1251,22 @@ struct NowPlayingView: View {
                                     lyricsScrollRevision &+= 1
                                 }
                             }).tint(Theme.accent).accessibilityLabel("播放进度")
-                            HStack { Text(clock(dragging ? seekValue : player.position)); Spacer(); Text(clock(player.duration)) }.font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted)
+                            ZStack {
+                                HStack(spacing: 8) {
+                                    Text(clock(dragging ? seekValue : player.position))
+                                    Spacer(minLength: 0)
+                                    Text(clock(player.duration))
+                                }
+                                Text("\(track.format.uppercased()) · \(track.sampleRate / 1000) kHz · \(track.bitrate / 1000) kbps")
+                                    .font(.caption2.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(Theme.sageInk)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.7)
+                                    .padding(.horizontal, 12).padding(.vertical, 5)
+                                    .background(Theme.sage, in: Capsule())
+                                    .padding(.horizontal, 46)
+                                    .accessibilityLabel("音质：\(track.format.uppercased())，\(track.sampleRate / 1000) 千赫兹，\(track.bitrate / 1000) kbps")
+                            }.font(.caption2.monospacedDigit()).foregroundStyle(Theme.muted)
                         }
                         HStack {
                             Button { player.cycleMode() } label: { Image(systemName: player.mode.symbol).foregroundStyle(player.mode == .sequential ? Theme.muted : Theme.accent).frame(width: 44, height: 44) }.accessibilityLabel(player.mode.title).accessibilityHint("切换播放模式")
@@ -1241,33 +1280,15 @@ struct NowPlayingView: View {
                             Button { showQueue = true } label: { Image(systemName: "list.bullet").frame(width: 44, height: 44) }.accessibilityLabel("播放列表")
                         }
                         HStack(spacing: 8) {
-                            Text("\(track.format.uppercased()) · \(track.sampleRate / 1000) kHz · \(track.bitrate / 1000) kbps")
-                                .font(.caption2.weight(.medium).monospacedDigit())
-                                .foregroundStyle(Theme.sageInk)
-                                .padding(.horizontal, 12).padding(.vertical, 5)
-                                .background(Theme.sage, in: Capsule())
-                            Button {
-                                withAnimation(.spring(response: 0.24, dampingFraction: 0.9)) {
-                                    showSpeedOverlay.toggle()
-                                }
-                            } label: {
-                                Label(PlayerModel.formatPlaybackRate(player.playbackRate), systemImage: "speedometer")
-                                    .font(.caption2.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(abs(player.playbackRate - 1.0) > 0.001 ? Theme.accent : Theme.secondary)
+                            if player.isCastingDLNA || player.activeOutput.kind == .airPlay || player.activeOutput.kind == .bluetooth {
+                                Label(player.outputName, systemImage: player.outputSymbol)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(Theme.accent)
                                     .padding(.horizontal, 12).padding(.vertical, 5)
                                     .background(Theme.surface, in: Capsule())
                                     .overlay(Capsule().stroke(Theme.border))
-                            }.buttonStyle(.plain)
-                                .accessibilityLabel("倍速播放 · \(PlayerModel.formatPlaybackRate(player.playbackRate))")
-                        }
-                        if player.isCastingDLNA || player.activeOutput.kind == .airPlay || player.activeOutput.kind == .bluetooth {
-                            Label(player.outputName, systemImage: player.outputSymbol)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(Theme.accent)
-                                .padding(.horizontal, 12).padding(.vertical, 5)
-                                .background(Theme.surface, in: Capsule())
-                                .overlay(Capsule().stroke(Theme.border))
-                        }
+                            }
+                        }.frame(maxWidth: .infinity)
                     }
                 }.padding(.horizontal, 30).padding(.top, 18).padding(.bottom, 35).frame(maxWidth: 500).frame(maxWidth: .infinity)
             }.background(LinearGradient(colors: [Theme.listeningStart, Theme.paper, Theme.listeningEnd], startPoint: .topLeading, endPoint: .bottomTrailing))
@@ -1293,6 +1314,35 @@ struct NowPlayingView: View {
                 lyricsScrollRevision &+= 1
             }
             .sheet(isPresented: $showQueue) { PlaybackQueueView() }
+    }
+}
+
+private struct PlaybackSpeedChip: View {
+    @ObservedObject var player: PlayerModel
+    let action: () -> Void
+
+    private var adjusted: Bool { abs(player.playbackRate - 1.0) > 0.001 }
+
+    var body: some View {
+        Button(action: action) {
+            Text(PlayerModel.formatPlaybackRate(player.playbackRate))
+                .font(.footnote.weight(.semibold).monospacedDigit())
+                .foregroundStyle(adjusted ? Theme.accent : Theme.secondary)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(adjusted ? Theme.accent.opacity(0.08) : Theme.surface,
+                            in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(adjusted ? Theme.accent.opacity(0.55) : Theme.border, lineWidth: 1)
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("倍速播放 · \(PlayerModel.formatPlaybackRate(player.playbackRate))")
+        .accessibilityHint("打开倍速面板")
     }
 }
 
@@ -1435,8 +1485,6 @@ struct SettingsView: View {
                         Text(mode.title).tag(mode.rawValue)
                     }
                 }.pickerStyle(.segmented)
-                Text("支持跟随系统自动切换，或固定使用「日间纸韵」与「夜间黑胶」。")
-                    .font(.caption).foregroundStyle(Theme.muted)
             }.listRowBackground(Theme.surface)
             Section("你的服务器") {
                 LabeledContent("状态", value: library.offline ? "离线 · 已下载音乐可播放" : "已连接")

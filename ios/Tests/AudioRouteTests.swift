@@ -110,6 +110,11 @@ struct AudioRouteTests: App {
         check(PlayerModel.classifyPort(.bluetoothHFP) == .bluetooth, "Bluetooth HFP must classify as bluetooth")
         check(PlayerModel.classifyPort(.bluetoothLE) == .bluetooth, "Bluetooth LE must classify as bluetooth")
         check(PlayerModel.classifyPort(.builtInSpeaker) == .speaker, "BuiltInSpeaker must classify as speaker")
+        check(PlayerModel.swipeDirection(for: CGSize(width: -90, height: 8)) == .next, "Swiping left on the record must advance the queue")
+        check(PlayerModel.swipeDirection(for: CGSize(width: 90, height: -8)) == .previous, "Swiping right on the record must go back")
+        check(PlayerModel.swipeDirection(for: CGSize(width: -59, height: 0)) == nil, "Short swipes must not change tracks")
+        check(PlayerModel.swipeDirection(for: CGSize(width: -70, height: 65)) == nil, "Diagonal drags must not change tracks")
+        check(PlayerModel.swipeDirection(for: CGSize(width: 10, height: -120)) == nil, "Vertical scrolling must not change tracks")
         check(!player.activeOutput.name.isEmpty, "Active output name must never be empty")
 
         for reason in [AVAudioSession.RouteChangeReason.newDeviceAvailable, .routeConfigurationChange] {

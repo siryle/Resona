@@ -148,6 +148,13 @@ final class PlayerModel: NSObject, ObservableObject {
         return tenths % 10 == 0 ? "\(tenths / 10)x" : String(format: "%.1fx", normalized)
     }
 
+    enum SwipeDirection { case next, previous }
+
+    static func swipeDirection(for translation: CGSize) -> SwipeDirection? {
+        guard abs(translation.width) > abs(translation.height) * 1.2, abs(translation.width) >= 60 else { return nil }
+        return translation.width < 0 ? .next : .previous
+    }
+
     @Published var current: Track?
     @Published var playing = false
     @Published var position: Double = 0

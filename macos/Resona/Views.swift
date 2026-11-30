@@ -607,7 +607,6 @@ struct ServerSettings: View {
                             Text(mode.title).tag(mode.rawValue)
                         }
                     }.pickerStyle(.segmented).labelsHidden()
-                    explanation("支持跟随系统自动切换，或固定使用「日间纸韵」与「夜间黑胶」。")
                 }
                 settingsSection("服务器") {
                     if let session = library.session {
