@@ -1798,6 +1798,7 @@ function setExpanded(expanded, focus = true) {
     renderListeningTrack();
     loadListeningLyrics();
   }
+  updateArtworkRotation();
   if (focus)
     $(listening.expanded ? "collapse-player" : "expand-player").focus({
       preventScroll: true,
@@ -1809,7 +1810,13 @@ function renderListeningTrack() {
   $("listening-artist").textContent = state.current.artist;
   $("listening-album").textContent = state.current.album;
   artwork($("listening-art"), state.current);
-  $("listening-record").classList.toggle("spinning", !audio.paused);
+  updateArtworkRotation();
+}
+function updateArtworkRotation() {
+  $("listening-record").classList.toggle("spinning", Boolean(
+    state.current && listening.expanded && !document.hidden &&
+    !audio.paused && !audio.ended && !audio.error,
+  ));
 }
 async function loadListeningLyrics(force = false) {
   const track = state.current;
@@ -2399,7 +2406,7 @@ audio.addEventListener("play", () => {
   state.playbackRequested = true;
   $("play-symbol").setAttribute("d", "M8 5h2v14H8Zm6 0h2v14h-2Z");
   $("play-pause").setAttribute("aria-label", "暂停");
-  $("listening-record").classList.add("spinning");
+  updateArtworkRotation();
   updateMediaSession();
   renderPlayerLyrics();
 });
@@ -2407,10 +2414,12 @@ audio.addEventListener("pause", () => {
   if (!audio.error) state.playbackRequested = false;
   $("play-symbol").setAttribute("d", "m9 5 11 7-11 7Z");
   $("play-pause").setAttribute("aria-label", "播放");
-  $("listening-record").classList.remove("spinning");
+  updateArtworkRotation();
   updateMediaSession();
   renderPlayerLyrics();
 });
+audio.addEventListener("ended", updateArtworkRotation);
+audio.addEventListener("error", updateArtworkRotation);
 audio.addEventListener("durationchange", () => {
   renderPlayerProgress();
   updateMediaSession();
@@ -2541,6 +2550,7 @@ async function bootstrap() {
   }
 }
 document.addEventListener("visibilitychange", () => {
+  updateArtworkRotation();
   if (!document.hidden && state.user) renewSessionIfNeeded();
 });
 window.addEventListener("online", () => {

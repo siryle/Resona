@@ -160,6 +160,15 @@ final class PlayerModel: NSObject, ObservableObject {
     @Published private(set) var queue: [Track] = []
     @Published var volume: Float = 0.8 {
         didSet {
+            if let device = dlnaDevice {
+                dlnaVolumeTask?.cancel()
+                let generation = dlnaGeneration
+                dlnaVolumeTask = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
+                    guard let self, self.dlnaGeneration == generation else { return }
+                    self.enqueueDLNA { [self] in try await self.dlnaClient.volume(device, value: self.volume) }
+                }
+            }
             #if os(macOS)
             if directAirPlayID != nil {
                 player.volume = 0
@@ -181,13 +190,31 @@ final class PlayerModel: NSObject, ObservableObject {
                 return
             }
             player.defaultRate = playbackRate
-            if (playing || player.timeControlStatus != .paused) && !interrupted && !callActive {
+            if !isCastingDLNA && (playing || player.timeControlStatus != .paused) && !interrupted && !callActive {
                 player.rate = playbackRate
             }
             updateNowPlaying()
             savePlaybackState()
         }
     }
+    @Published private(set) var dlnaDevices: [DLNADevice] = []
+    @Published private(set) var dlnaScanning = false
+    @Published private(set) var dlnaConnecting = false
+    @Published private(set) var dlnaDevice: DLNADevice?
+    @Published private(set) var dlnaError: String?
+    var isCastingDLNA: Bool { dlnaDevice != nil }
+    var outputName: String { dlnaDevice.map { "DLNA · \($0.name)" } ?? activeOutput.name }
+    var outputSymbol: String { isCastingDLNA ? "hifispeaker.fill" : activeOutput.kind.symbol }
+    private let dlnaClient = DLNAClient()
+    private let dlnaRelay = DLNAMediaRelay()
+    private var dlnaWork: Task<Void, Never>?
+    private var dlnaPollTask: Task<Void, Never>?
+    private var dlnaVolumeTask: Task<Void, Never>?
+    private var dlnaGeneration = 0
+    private var dlnaWorkID = 0
+    private var dlnaControlsInFlight = 0
+    private var dlnaLastTransport = ""
+    private var dlnaTrackID: String?
     @Published private(set) var activeOutput = AudioOutputDevice(id: "system", name: "本机输出", kind: .speaker, isDefault: true)
     @Published private(set) var availableOutputs: [AudioOutputDevice] = []
     @Published private(set) var selectedOutputUID: String?
@@ -255,7 +282,6 @@ final class PlayerModel: NSObject, ObservableObject {
         self.nowPlayingSession = MPNowPlayingSession(players: [player])
         player.allowsExternalPlayback = false
         nowPlayingSession.automaticallyPublishesNowPlayingInfo = true
-        nowPlayingSession.becomeActiveIfPossible()
         Task { @MainActor in
             if Bundle.main.bundleURL.pathExtension == "app" {
                 UIApplication.shared.beginReceivingRemoteControlEvents()
@@ -273,7 +299,7 @@ final class PlayerModel: NSObject, ObservableObject {
         player.defaultRate = playbackRate
         playbackObserver = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.isCastingDLNA else { return }
                 let active = self.player.timeControlStatus != .paused
                 if active && !self.playbackRequested && self.player.rate == 0 {
                     return
@@ -289,7 +315,7 @@ final class PlayerModel: NSObject, ObservableObject {
         }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.2, preferredTimescale: 600), queue: .main) { [weak self] time in
             Task { @MainActor [weak self] in
-                guard let self, self.player.currentItem != nil else { return }
+                guard let self, !self.isCastingDLNA, self.player.currentItem != nil else { return }
                 if self.pendingSeekTarget == nil {
                     self.position = time.seconds.isFinite ? time.seconds : 0
                 }
@@ -311,7 +337,7 @@ final class PlayerModel: NSObject, ObservableObject {
             let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             let options = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.isCastingDLNA else { return }
                 if type == AVAudioSession.InterruptionType.began.rawValue {
                     self.interrupted = true
                     // Preserve user intent even when AVPlayer has already reported the system pause.
@@ -334,6 +360,7 @@ final class PlayerModel: NSObject, ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.refreshAudioOutputs()
+                guard !self.isCastingDLNA else { return }
                 switch reason {
                 case .oldDeviceUnavailable:
                     self.pause()
@@ -493,7 +520,7 @@ final class PlayerModel: NSObject, ObservableObject {
         }
     }
 
-    func play(_ track: Track, queue: [Track], session: Session?, recovering: Bool = false, startPosition: Double = 0) {
+    func play(_ track: Track, queue: [Track], session: Session?, recovering: Bool = false, startPosition: Double = 0, autoplay: Bool = true) {
         if let session { cache.activate(session) }
         let local = localAudio(track)
         guard local != nil || session != nil else { error = "请在设置中连接服务器，或播放已下载的歌曲。"; return }
@@ -514,6 +541,12 @@ final class PlayerModel: NSObject, ObservableObject {
         plainLyrics = ""
         error = nil
         loadLyrics(for: track, session: session)
+        if isCastingDLNA {
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            startDLNAPlayback(track, autoplay: autoplay)
+            return
+        }
         let asset: AVURLAsset
         if let local {
             asset = AVURLAsset(url: local)
@@ -578,10 +611,26 @@ final class PlayerModel: NSObject, ObservableObject {
             }
         }
         savePlaybackState()
-        resume(automatically: recovering)
+        if autoplay { resume(automatically: recovering) } else { pause() }
     }
 
     func resume(automatically: Bool = false) {
+        if let device = dlnaDevice, let current {
+            if dlnaTrackID != current.id { startDLNAPlayback(current, autoplay: true) }
+            else {
+                playbackRequested = true
+                let generation = dlnaGeneration
+                enqueueDLNA { [self] in
+                    if reachedEnd || (duration > 0 && position >= duration) { try await dlnaClient.seek(device, position: 0) }
+                    try await dlnaClient.control(device, action: "Play", arguments: [("Speed", "1")])
+                    guard dlnaGeneration == generation else { return }
+                    playing = true
+                    reachedEnd = false
+                    updateNowPlaying()
+                }
+            }
+            return
+        }
         guard !callActive, !(automatically && interrupted), let current else { return }
         if player.currentItem == nil {
             play(current, queue: queue, session: session, startPosition: position)
@@ -608,6 +657,15 @@ final class PlayerModel: NSObject, ObservableObject {
     }
     func pause() {
         playbackRequested = false
+        if let device = dlnaDevice {
+            let generation = dlnaGeneration
+            enqueueDLNA { [self] in
+                try await dlnaClient.control(device, action: "Pause")
+                guard dlnaGeneration == generation else { return }
+                playing = false
+                updateNowPlaying()
+            }
+        }
         player.pause()
         #if os(macOS)
         if directAirPlayID != nil {
@@ -624,6 +682,11 @@ final class PlayerModel: NSObject, ObservableObject {
         reachedEnd = false
         let clamped = min(max(0, seconds), duration)
         position = clamped
+        if let device = dlnaDevice {
+            enqueueDLNA { [self] in try await dlnaClient.seek(device, position: clamped); updateNowPlaying() }
+            savePlaybackState()
+            return
+        }
         seekGeneration &+= 1
         let generation = seekGeneration
         if player.currentItem != nil {
@@ -654,7 +717,7 @@ final class PlayerModel: NSObject, ObservableObject {
     }
 
     func next(automatic: Bool = false) {
-        guard !automatic || (!interrupted && !callActive) else { return }
+        guard !automatic || isCastingDLNA || (!interrupted && !callActive) else { return }
         guard let current, !queue.isEmpty,
               let index = queue.firstIndex(where: { $0.id == current.id }) else { return }
         if automatic && mode == .repeatOne {
@@ -709,6 +772,17 @@ final class PlayerModel: NSObject, ObservableObject {
     }
 
     func stop() {
+        if let device = dlnaDevice {
+            dlnaGeneration &+= 1
+            dlnaPollTask?.cancel()
+            dlnaPollTask = nil
+            dlnaDevice = nil
+            dlnaTrackID = nil
+            enqueueDLNA(requireCurrentRoute: false) { [self] in
+                try? await dlnaClient.control(device, action: "Stop")
+            }
+            dlnaRelay.close()
+        }
         pause()
         seekGeneration &+= 1
         pendingSeekTarget = nil
@@ -749,7 +823,7 @@ final class PlayerModel: NSObject, ObservableObject {
         if includePlaybackTiming {
             info[MPMediaItemPropertyPlaybackDuration] = duration
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = position
-            info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? Double(playbackRate) : 0.0
+            info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? (isCastingDLNA ? 1.0 : Double(playbackRate)) : 0.0
             info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = Double(playbackRate)
         }
         if let index = queue.firstIndex(where: { $0.id == track.id }) {
@@ -784,19 +858,21 @@ final class PlayerModel: NSObject, ObservableObject {
         let audioSession = AVAudioSession.sharedInstance()
         if audioSession.category == .playback,
            audioSession.mode == .default,
-           audioSession.routeSharingPolicy == .longFormAudio {
+           audioSession.routeSharingPolicy == .default {
             return
         }
-        try audioSession.setCategory(.playback, mode: .default, policy: .longFormAudio)
+        try audioSession.setCategory(.playback, mode: .default, policy: .default)
     }
 
-    private func activateNowPlayingSession() {
+    private func activateNowPlayingSession(manually: Bool = false) {
+        guard manually || playing || playbackRequested else { return }
         nowPlayingSession.becomeActiveIfPossible()
     }
 
     func handleCallStateChanged(active: Bool) {
         guard callActive != active else { return }
         callActive = active
+        guard !isCastingDLNA else { return }
         if active {
             // Some VoIP calls change call state without a matching audio interruption.
             player.pause()
@@ -808,6 +884,7 @@ final class PlayerModel: NSObject, ObservableObject {
     }
 
     func prepareForAudioRouteSelection() {
+        if isCastingDLNA { selectDLNADevice(nil) }
         guard !interrupted, !callActive else {
             refreshAudioOutputs()
             return
@@ -815,7 +892,7 @@ final class PlayerModel: NSObject, ObservableObject {
         try? configureAudioSession()
         if current != nil {
             try? AVAudioSession.sharedInstance().setActive(true)
-            activateNowPlayingSession()
+            activateNowPlayingSession(manually: true)
             updateNowPlaying()
         }
         refreshAudioOutputs()
@@ -891,11 +968,11 @@ final class PlayerModel: NSObject, ObservableObject {
         if let uid = selectedOutputUID, !devices.contains(where: { $0.id == uid }) {
             selectedOutputUID = nil
             player.audioOutputDeviceUniqueID = nil
-            if playing || playbackRequested { pause() }
+            if !isCastingDLNA && (playing || playbackRequested) { pause() }
         } else if selectedOutputUID == nil,
                   (activeOutput.kind == .bluetooth || activeOutput.kind == .headphones),
                   !devices.contains(where: { $0.id == activeOutput.id }) {
-            if playing || playbackRequested { pause() }
+            if !isCastingDLNA && (playing || playbackRequested) { pause() }
         }
         availableOutputs = devices
         if let uid = selectedOutputUID, let match = devices.first(where: { $0.id == uid }) {
@@ -915,6 +992,7 @@ final class PlayerModel: NSObject, ObservableObject {
     }
 
     func selectAudioOutput(_ uid: String?) {
+        if isCastingDLNA { selectDLNADevice(nil) }
         if directAirPlayID != nil || directAirPlayConnectingID != nil {
             disconnectDirectAirPlay()
         }
@@ -924,6 +1002,7 @@ final class PlayerModel: NSObject, ObservableObject {
     }
 
     func prepareForAirPlayRouting() {
+        if isCastingDLNA { selectDLNADevice(nil) }
         if directAirPlayID != nil || directAirPlayConnectingID != nil {
             disconnectDirectAirPlay()
         }
@@ -954,6 +1033,7 @@ final class PlayerModel: NSObject, ObservableObject {
     }
 
     func selectDirectAirPlay(_ deviceID: String) {
+        if isCastingDLNA { selectDLNADevice(nil) }
         if directAirPlayID == deviceID {
             disconnectDirectAirPlay()
             return
@@ -1115,6 +1195,164 @@ final class PlayerModel: NSObject, ObservableObject {
         return value.takeRetainedValue() as String
     }
     #endif
+}
+
+extension PlayerModel {
+    func scanDLNADevices(session: Session?) async {
+        guard !dlnaScanning else { return }
+        dlnaScanning = true
+        dlnaError = nil
+        defer { dlnaScanning = false }
+        let found = await dlnaClient.discover(session: session)
+        var merged = Dictionary(dlnaDevices.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for device in found { merged[device.id] = device }
+        dlnaDevices = merged.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    func addDLNADevice(_ address: String) async {
+        do {
+            let url = try DLNAClient.httpURL(address.trimmingCharacters(in: .whitespacesAndNewlines))
+            let device = try await dlnaClient.device(at: url)
+            dlnaDevices.removeAll { $0.id == device.id }
+            dlnaDevices.append(device)
+            dlnaDevices.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            dlnaError = nil
+        } catch { dlnaError = error.localizedDescription }
+    }
+
+    func selectDLNADevice(_ device: DLNADevice?) {
+        guard dlnaDevice?.id != device?.id else { return }
+        let previous = dlnaDevice
+        let wasPlaying = playing || playbackRequested
+        let savedPosition = position
+        dlnaGeneration &+= 1
+        dlnaPollTask?.cancel()
+        dlnaPollTask = nil
+        dlnaTrackID = nil
+        dlnaLastTransport = ""
+        dlnaError = nil
+        dlnaConnecting = false
+        player.pause()
+        playing = false
+        #if os(macOS)
+        if directAirPlayID != nil || directAirPlayConnectingID != nil { disconnectDirectAirPlay() }
+        #endif
+        dlnaDevice = device
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver); self.endObserver = nil }
+        statusObserver = nil
+        if let previous {
+            enqueueDLNA(requireCurrentRoute: false) { [self] in try? await dlnaClient.control(previous, action: "Stop") }
+        }
+        if device != nil {
+            player.replaceCurrentItem(with: nil)
+            if let current { startDLNAPlayback(current, autoplay: wasPlaying) }
+        } else {
+            dlnaRelay.close()
+            if let current {
+                enqueueDLNA { [self] in
+                    play(current, queue: queue, session: session, startPosition: savedPosition, autoplay: wasPlaying)
+                }
+            }
+        }
+        updateNowPlaying()
+    }
+
+    private func enqueueDLNA(requireCurrentRoute: Bool = true, _ operation: @escaping @MainActor () async throws -> Void) {
+        let previous = dlnaWork
+        let generation = dlnaGeneration
+        dlnaWorkID &+= 1
+        let workID = dlnaWorkID
+        dlnaControlsInFlight += 1
+        dlnaWork = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            defer {
+                self.dlnaControlsInFlight -= 1
+                if self.dlnaWorkID == workID { self.dlnaWork = nil }
+            }
+            guard !requireCurrentRoute || self.dlnaGeneration == generation else { return }
+            do { try await operation() }
+            catch {
+                guard self.dlnaGeneration == generation else { return }
+                self.dlnaError = error.localizedDescription
+                self.error = self.dlnaError
+                self.playing = false
+                self.playbackRequested = false
+                self.dlnaConnecting = false
+                self.updateNowPlaying()
+            }
+        }
+    }
+
+    private func startDLNAPlayback(_ track: Track, autoplay: Bool) {
+        guard let device = dlnaDevice else { return }
+        dlnaGeneration &+= 1
+        let generation = dlnaGeneration
+        let startPosition = position
+        let local = localAudio(track)
+        let cover = localStore(for: track)?.sidecar(track.id, name: "cover")
+        let session = session
+        dlnaLastTransport = ""
+        dlnaTrackID = nil
+        dlnaConnecting = true
+        playing = false
+        playbackRequested = autoplay
+        enqueueDLNA { [self] in
+            let urls: (URL, URL?)
+            if let session, let ticket = try? await dlnaClient.mediaTicket(track: track, session: session) {
+                dlnaRelay.close()
+                urls = ticket
+            } else {
+                urls = try await dlnaRelay.prepare(track: track, audio: local, cover: cover, session: session, target: device.transportURL)
+            }
+            guard dlnaGeneration == generation else { return }
+            let (mediaURL, coverURL) = urls
+            try await dlnaClient.load(device, track: track, media: mediaURL, cover: coverURL, position: startPosition, autoplay: autoplay)
+            guard dlnaGeneration == generation else { return }
+            dlnaTrackID = track.id
+            dlnaConnecting = false
+            playing = autoplay && playbackRequested
+            updateNowPlaying()
+            savePlaybackState()
+            startDLNAPolling()
+        }
+    }
+
+    private func startDLNAPolling() {
+        dlnaPollTask?.cancel()
+        dlnaPollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 1_200_000_000) } catch { return }
+                guard let self else { return }
+                await self.pollDLNAState()
+            }
+        }
+    }
+
+    private func pollDLNAState() async {
+        guard let device = dlnaDevice, dlnaControlsInFlight == 0, !dlnaConnecting else { return }
+        let generation = dlnaGeneration
+        let workID = dlnaWorkID
+        do {
+            let state = try await dlnaClient.state(device)
+            guard !Task.isCancelled, dlnaGeneration == generation, dlnaWorkID == workID, dlnaControlsInFlight == 0 else { return }
+            let previous = dlnaLastTransport
+            let previousPosition = position
+            dlnaLastTransport = state.transport
+            if state.duration > 0 { duration = state.duration }
+            position = state.position
+            playing = state.transport == "PLAYING" || state.transport == "TRANSITIONING"
+            updateNowPlaying()
+            savePlaybackState()
+            if playbackRequested, previous == "PLAYING", ["STOPPED", "NO_MEDIA_PRESENT"].contains(state.transport),
+               dlnaTrackID == current?.id,
+               duration <= 0 || max(previousPosition, position) >= duration - 4 {
+                next(automatic: true)
+            }
+        } catch {
+            // A transient polling failure must not interrupt the speaker or restart local audio.
+        }
+    }
 }
 
 #if os(iOS)

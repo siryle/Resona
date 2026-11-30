@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Exercise shared Apple DLNA playback against a real HTTP/SOAP renderer fixture."""
+import json
+import subprocess
+import tempfile
+import threading
+import xml.etree.ElementTree as ET
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from version import ROOT
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="resona-dlna-tests-") as tmp:
+        folder = Path(tmp)
+        audio = folder / "song.mp3"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                        "-t", "60", "-c:a", "libmp3lame", str(audio)], check=True)
+        data = audio.read_bytes()
+        cover = b"test-cover"
+        state = {"transport": "STOPPED", "position": "0:00:00", "duration": "0:01:00", "uri": "", "actions": []}
+        lock = threading.Lock()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def respond(self, value, status=200, content_type="application/json", headers=None):
+                payload = value if isinstance(value, bytes) else json.dumps(value).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(payload)
+
+            def do_HEAD(self):
+                self.do_GET()
+
+            def do_GET(self):
+                if self.path == "/desc.xml":
+                    self.respond(b'''<root xmlns="urn:schemas-upnp-org:device-1-0"><device>
+                    <friendlyName>Fixture &amp; Speaker</friendlyName><UDN>uuid:fixture-speaker</UDN>
+                    <serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:2</serviceType>
+                    <controlURL>/transport</controlURL></service><service>
+                    <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+                    <controlURL>/rendering</controlURL></service></serviceList></device></root>''', content_type="text/xml")
+                elif self.path == "/stats":
+                    with lock:
+                        self.respond(state)
+                elif self.path.startswith("/music/api/v1/dlna/media/"):
+                    self.respond(data, content_type="audio/mpeg")
+                elif self.path.startswith("/music/api/v1/tracks/"):
+                    if self.headers.get("Authorization") != "Bearer fixture-token":
+                        return self.respond({}, status=401)
+                    payload = cover if self.path.endswith("/cover") else data
+                    content_type = "image/jpeg" if self.path.endswith("/cover") else "audio/mpeg"
+                    raw_range = self.headers.get("Range")
+                    if raw_range == "bytes=4-10":
+                        self.respond(payload[4:11], status=206, content_type=content_type,
+                                     headers={"Content-Range": f"bytes 4-10/{len(payload)}"})
+                    else:
+                        self.respond(payload, content_type=content_type)
+                else:
+                    self.respond({}, status=404)
+
+            def do_POST(self):
+                if self.path == "/music/api/v1/dlna/ticket":
+                    if self.headers.get("Authorization") != "Bearer fixture-token":
+                        return self.respond({}, status=401)
+                    return self.respond({"media_path": "/api/v1/dlna/media/ticket/song%20%26%20live.mp3", "cover_path": "/api/v1/dlna/cover/ticket"})
+                if self.path == "/complete":
+                    with lock:
+                        state.update(transport="STOPPED", position="0:00:00")
+                    return self.respond({})
+                if self.path == "/near-end":
+                    with lock:
+                        state.update(transport="PLAYING", position="0:00:59")
+                    return self.respond({})
+                if self.path == "/reset-actions":
+                    with lock:
+                        state["actions"] = []
+                    return self.respond({})
+                root = ET.fromstring(self.rfile.read(int(self.headers["Content-Length"])))
+                action_node = list(list(root)[0])[0]
+                action = action_node.tag.rsplit("}", 1)[-1]
+                args = {node.tag: node.text or "" for node in action_node}
+                service, header_action = self.headers["SOAPAction"].strip('"').split("#")
+                assert action == header_action
+                assert service.endswith(":2" if self.path == "/transport" else ":1")
+                with lock:
+                    state["actions"].append(action)
+                    inner = ""
+                    if action == "SetAVTransportURI":
+                        state.update(uri=args["CurrentURI"], transport="STOPPED", position="0:00:00")
+                        ET.fromstring(args["CurrentURIMetaData"])
+                    elif action == "Play":
+                        assert args["Speed"] == "1"
+                        state["transport"] = "PLAYING"
+                    elif action == "Pause":
+                        state["transport"] = "PAUSED_PLAYBACK"
+                    elif action == "Stop":
+                        state["transport"] = "STOPPED"
+                    elif action == "Seek":
+                        state["position"] = args["Target"]
+                    elif action == "SetVolume":
+                        state["volume"] = int(args["DesiredVolume"])
+                    elif action == "GetTransportInfo":
+                        inner = f'<CurrentTransportState>{state["transport"]}</CurrentTransportState>'
+                    elif action == "GetPositionInfo":
+                        inner = f'<RelTime>{state["position"]}</RelTime><TrackDuration>{state["duration"]}</TrackDuration>'
+                self.respond(f'<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>'
+                             f'<u:{action}Response xmlns:u="{service}">{inner}</u:{action}Response>'
+                             '</s:Body></s:Envelope>'.encode(), content_type="text/xml")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            names = ("API.swift", "Player.swift", "Lyrics.swift", "Offline.swift", "TrackSelection.swift", "DLNA.swift", "DLNAMediaRelay.swift")
+            executable = folder / "dlna-tests"
+            subprocess.run(["swiftc", "-swift-version", "5", *[str(ROOT / "ios/Resona" / name) for name in names],
+                            str(ROOT / "ios/Tests/DLNATests.swift"), "-o", str(executable)], check=True)
+            subprocess.run([str(executable), str(audio), f"http://127.0.0.1:{server.server_port}"], check=True, timeout=120)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -48,8 +48,10 @@ struct AudioRouteTests: App {
               commands.changePlaybackRateCommand.isEnabled,
               "MPNowPlayingSession remote commands must be enabled for system route controls")
         let session = AVAudioSession.sharedInstance()
-        check(session.category == .playback && session.routeSharingPolicy == .longFormAudio,
-              "Music must configure the system long-form audio route before playback")
+        check(session.category == .playback && session.routeSharingPolicy == .default,
+              "Startup must use the default route policy without automatic AirPlay suggestions")
+        check(!player.nowPlayingSession.isActive,
+              "Opening the app without playback must not activate the Now Playing session")
         player.volume = 0
         player.play(track, queue: [track], session: nil)
         for _ in 0..<30 {
@@ -60,8 +62,8 @@ struct AudioRouteTests: App {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         check(engine.rate > 0, player.error ?? "Playback did not start")
-        check(session.category == .playback && session.routeSharingPolicy == .longFormAudio,
-              "Music must participate in the system long-form audio route")
+        check(session.category == .playback && session.routeSharingPolicy == .default,
+              "Playback must preserve manual routing without opting into automatic AirPlay handoff")
         check(player.nowPlayingSession.automaticallyPublishesNowPlayingInfo,
               "Playing audio must automatically publish Now Playing info via MPNowPlayingSession")
         let playingCenter = player.nowPlayingInfoCenter
@@ -73,8 +75,8 @@ struct AudioRouteTests: App {
         check(((playingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? NSNumber)?.doubleValue ?? 0) > 0,
               "Now Playing info must report a positive playback rate while playing")
         player.prepareForAudioRouteSelection()
-        check(session.category == .playback && session.routeSharingPolicy == .longFormAudio,
-              "Route selection prep must preserve long-form audio policy while playing")
+        check(session.category == .playback && session.routeSharingPolicy == .default,
+              "Manual route selection must preserve the playback audio category")
         check(player.nowPlayingSession.automaticallyPublishesNowPlayingInfo,
               "Route selection prep must preserve automatic Now Playing publication while playing")
         check(player.nowPlayingInfoCenter.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String == track.title,
@@ -101,8 +103,8 @@ struct AudioRouteTests: App {
         check(((pausedCenter.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? NSNumber)?.doubleValue ?? -1) == 0,
               "Paused audio must report playback rate 0")
         player.prepareForAudioRouteSelection()
-        check(session.category == .playback && session.routeSharingPolicy == .longFormAudio,
-              "Route selection prep must preserve long-form audio policy while paused")
+        check(session.category == .playback && session.routeSharingPolicy == .default,
+              "Manual route selection while paused must preserve the playback audio category")
         check(player.nowPlayingInfoCenter.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String == track.title,
               "Route selection prep must preserve track metadata while paused")
         check(((player.nowPlayingInfoCenter.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? NSNumber)?.doubleValue ?? -1) == 0,

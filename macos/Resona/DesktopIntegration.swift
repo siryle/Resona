@@ -477,8 +477,8 @@ private struct MenuPlaybackView: View {
             Divider()
             HStack(spacing: 10) {
                 let directName = player.directAirPlayOutputs.first(where: { $0.id == player.directAirPlayID })?.name
-                let outputTitle = directName.map { "AirPlay · \($0)" } ?? (player.airPlayActive ? "AirPlay · \(player.activeOutput.name)" : "AirPlay")
-                Label(outputTitle, systemImage: "airplayaudio")
+                let outputTitle = player.isCastingDLNA ? player.outputName : directName.map { "AirPlay · \($0)" } ?? (player.airPlayActive ? "AirPlay · \(player.activeOutput.name)" : "播放至音箱")
+                Label(outputTitle, systemImage: player.isCastingDLNA ? "hifispeaker.fill" : "airplayaudio")
                     .font(.caption)
                     .lineLimit(1)
                 Spacer()
@@ -507,9 +507,21 @@ private struct MenuPlaybackView: View {
                     }
                     Divider()
                     Button("刷新 AirPlay 音箱") { player.refreshDirectAirPlayDevices() }
+                    Divider()
+                    Section("DLNA 音箱") {
+                        ForEach(player.dlnaDevices) { device in
+                            Button(device.name) { player.selectDLNADevice(device) }
+                        }
+                        if player.isCastingDLNA {
+                            Button("停止 DLNA 投送，切回本机") { player.selectDLNADevice(nil) }
+                        }
+                        Button(player.dlnaScanning ? "正在搜索…" : "搜索 DLNA 音箱") {
+                            Task { await player.scanDLNADevices(session: desktop.library.session) }
+                        }.disabled(player.dlnaScanning)
+                    }
                 } label: {
                     Image(systemName: "airplayaudio")
-                }.menuStyle(.borderlessButton).fixedSize().help("选择 AirPlay 音箱")
+                }.menuStyle(.borderlessButton).fixedSize().help("选择 AirPlay 或 DLNA 音箱")
                 if player.hasAirPlay2Targets {
                     MacAirPlayPicker(player: player) { presenting in
                         desktop.setAirPlayPickerPresenting(presenting)

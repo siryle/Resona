@@ -81,6 +81,7 @@ struct MacAirPlayPopover: View {
     @EnvironmentObject private var player: PlayerModel
 
     var body: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("AirPlay")
@@ -177,6 +178,9 @@ struct MacAirPlayPopover: View {
                 }
             }
 
+            Divider()
+            DLNAOutputSection()
+
             if let directError = player.directAirPlayError, !directError.isEmpty {
                 Text(directError)
                     .font(.system(size: 11))
@@ -185,7 +189,8 @@ struct MacAirPlayPopover: View {
             }
         }
         .padding(14)
-        .frame(width: 248)
+        }
+        .frame(width: 320, height: 480)
         .foregroundStyle(Theme.ink)
         .background(Theme.surface)
         .onAppear {
@@ -402,13 +407,13 @@ struct DesktopPlaybackBar: View {
                         }
                     let directName = player.directAirPlayOutputs.first(where: { $0.id == player.directAirPlayID })?.name
                     let isAirPlay = directName != nil || player.airPlayActive
-                    let activeTitle = directName ?? (player.airPlayActive ? player.activeOutput.name : "未连接")
+                    let activeTitle = player.isCastingDLNA ? player.outputName : directName ?? (player.airPlayActive ? player.activeOutput.name : "未连接")
                     Button { showAirPlayPicker.toggle() } label: {
-                        Image(systemName: "airplayaudio")
+                        Image(systemName: player.isCastingDLNA ? "hifispeaker.fill" : "airplayaudio")
                             .frame(width: 28, height: 36)
-                            .foregroundStyle(isAirPlay || player.directAirPlayConnectingID != nil ? Theme.accent : Theme.ink)
-                    }.help("AirPlay · \(activeTitle)")
-                        .accessibilityLabel("AirPlay · \(activeTitle)")
+                            .foregroundStyle(player.isCastingDLNA || isAirPlay || player.directAirPlayConnectingID != nil ? Theme.accent : Theme.ink)
+                    }.help("播放至音箱 · \(activeTitle)")
+                        .accessibilityLabel("播放至音箱 · \(activeTitle)")
                         .focused($focusedControl, equals: .airplay)
                         .popover(isPresented: $showAirPlayPicker, arrowEdge: .top) {
                             MacAirPlayPopover()

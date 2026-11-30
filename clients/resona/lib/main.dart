@@ -13,6 +13,7 @@ import 'dlna.dart';
 import 'android_audio.dart';
 import 'track_selection.dart';
 import 'lyrics.dart';
+import 'playback_artwork.dart';
 import 'windows_desktop.dart';
 
 export 'lyrics.dart';
@@ -2097,51 +2098,17 @@ class DesktopListening extends StatelessWidget {
           final padding = wide ? 40.0 : 20.0;
           final poster = LayoutBuilder(
             builder: (context, area) {
-              final side = (wide ? area.maxHeight - 180 : 110.0).clamp(
+              final side = (wide ? (area.maxHeight - 180) / 1.22 : 110.0).clamp(
                 80.0,
                 (area.maxWidth - 24).clamp(80.0, 350.0),
               );
               final record = Semantics(
                 label: '${track.album} 专辑封面',
                 image: true,
-                child: Container(
-                  width: side,
-                  height: side,
-                  decoration: const BoxDecoration(
-                    shape: BoxShape.circle,
-                    gradient: LinearGradient(
-                      colors: [Color(0xff333333), Color(0xff101010)],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Color(0x38000000),
-                        blurRadius: 18,
-                        offset: Offset(0, 8),
-                      ),
-                    ],
-                  ),
-                  child: Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      for (var i = 0; i < 12; i++)
-                        Container(
-                          margin: EdgeInsets.all(8 + i * 4),
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            border: Border.all(color: const Color(0x0cffffff)),
-                          ),
-                        ),
-                      ClipOval(
-                        child: Cover(
-                          controller: c,
-                          track: track,
-                          size: side * .72,
-                        ),
-                      ),
-                    ],
-                  ),
+                child: VinylArtwork(
+                  playing: c.playing,
+                  side: side,
+                  child: Cover(controller: c, track: track, size: side * .6072),
                 ),
               );
               final information = Column(
@@ -3112,6 +3079,7 @@ Future<void> showPlayer(
         return const SizedBox(height: 100, child: Center(child: Text('播放已停止')));
       }
       final max = c.duration.inMilliseconds / 1000;
+      final recordSide = (MediaQuery.sizeOf(context).width * .4).clamp(96.0, 180.0);
       return SizedBox(
         height: MediaQuery.sizeOf(context).height * .85,
         child: Padding(
@@ -3149,7 +3117,11 @@ Future<void> showPlayer(
               const SizedBox(height: 16),
               Row(
                 children: [
-                  Cover(controller: c, track: track, size: 80),
+                  VinylArtwork(
+                    playing: c.playing,
+                    side: recordSide,
+                    child: Cover(controller: c, track: track, size: recordSide * .6072),
+                  ),
                   const SizedBox(width: 16),
                   Expanded(
                     child: Column(

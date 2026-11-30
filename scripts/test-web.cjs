@@ -456,7 +456,42 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
           .querySelector("#listening-lyrics-list")
           .textContent.includes("First line"),
     );
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.locator("#audio").evaluate(audio => audio.play());
+    const cover = page.locator(".listening-vinyl");
+    await page.waitForFunction(() => document.querySelector(".listening-vinyl").getAnimations().length === 1);
+    assert.equal(await cover.evaluate(node => {
+      const animation = node.getAnimations()[0];
+      animation.currentTime = 8000;
+      const transform = new DOMMatrixReadOnly(getComputedStyle(node).transform);
+      return Math.abs(transform.a) < 0.01 && transform.b > 0.99;
+    }), true, "playing cover makes a quarter turn after eight seconds");
+    await page.locator("#audio").evaluate(audio => audio.pause());
+    await page.waitForFunction(() => document.querySelector(".listening-vinyl").getAnimations()[0]?.playState === "paused");
+    await page.waitForFunction(() => new DOMMatrixReadOnly(getComputedStyle(document.querySelector(".listening-tonearm")).transform).b < -0.4);
+    const pausedTime = await cover.evaluate(node => node.getAnimations()[0].currentTime);
+    assert(pausedTime >= 8000, "pause preserves the current rotation angle");
+    const pausedTransform = await cover.evaluate(node => getComputedStyle(node).transform);
+    await page.waitForTimeout(150);
+    assert.equal(await cover.evaluate(node => node.getAnimations()[0].currentTime), pausedTime, "paused artwork does not rotate");
+    assert.equal(await cover.evaluate(node => getComputedStyle(node).transform), pausedTransform);
+    await page.locator("#audio").evaluate(audio => audio.play());
+    await page.waitForFunction(() => document.querySelector(".listening-vinyl").getAnimations()[0]?.playState === "running");
+    assert(await cover.evaluate((node, time) => node.getAnimations()[0].currentTime >= time, pausedTime), "resume continues from the paused angle");
+    await page.waitForFunction(() => Math.abs(new DOMMatrixReadOnly(getComputedStyle(document.querySelector(".listening-tonearm")).transform).b) < 0.01);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    assert.equal(await cover.evaluate(node => node.getAnimations().length), 0);
+    assert.equal(await cover.evaluate(node => getComputedStyle(node).transform), "none");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.waitForFunction(() => document.querySelector(".listening-vinyl").getAnimations().length === 1);
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 1000 });
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+      await page.locator("#now-playing-view").screenshot({ path: `.build/vinyl-player-${width}.png`, animations: "disabled" });
+    }
     await page.locator("#collapse-player").click();
+    assert(await cover.evaluate(node => node.getAnimations().every(animation => animation.playState === "paused")), "collapsed cover stops animating");
+    await page.emulateMedia({ reducedMotion: "reduce" });
     await page.setViewportSize({ width: 1440, height: 1000 });
     await page.locator(".nav-item[data-view=settings]").click();
     await page.locator("#lyrics-priority li").nth(3).waitFor();

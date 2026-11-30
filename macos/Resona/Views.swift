@@ -517,11 +517,9 @@ struct ListeningView: View {
             HStack(spacing: 40) {
                 if let track = player.current {
                     VStack(spacing: 22) {
-                        ZStack {
-                            Circle().fill(.black.gradient).shadow(color: .black.opacity(0.22), radius: 18, y: 8)
-                            ForEach(0..<12) { index in Circle().stroke(.white.opacity(0.045), lineWidth: 1).padding(CGFloat(index) * 4 + 8) }
-                            Artwork(path: track.artwork).clipShape(Circle()).padding(geometry.size.width * 0.048)
-                        }.aspectRatio(1, contentMode: .fit).frame(maxWidth: 350)
+                        PlaybackRecord(playing: player.playing) {
+                            Artwork(path: track.artwork)
+                        }.frame(maxWidth: 350, maxHeight: geometry.size.height * 0.58)
                         Text(track.title).font(.title2.weight(.semibold))
                         Text("\(track.artist) · \(track.album)").font(.callout).foregroundStyle(Theme.secondary).lineLimit(2)
                         HStack(spacing: 8) {
@@ -532,19 +530,19 @@ struct ListeningView: View {
                                 .background(Theme.sage, in: Capsule())
                             let directName = player.directAirPlayOutputs.first(where: { $0.id == player.directAirPlayID })?.name
                             let isAirPlay = directName != nil || player.airPlayActive
-                            let displayTitle = directName.map { "AirPlay · \($0)" } ?? (player.airPlayActive ? "AirPlay · \(player.activeOutput.name)" : "AirPlay")
+                            let displayTitle = player.isCastingDLNA ? player.outputName : directName.map { "AirPlay · \($0)" } ?? (player.airPlayActive ? "AirPlay · \(player.activeOutput.name)" : "播放至音箱")
                             Button {
                                 showAirPlayPicker.toggle()
                             } label: {
-                                Label(displayTitle, systemImage: "airplayaudio")
+                                Label(displayTitle, systemImage: player.isCastingDLNA ? "hifispeaker.fill" : "airplayaudio")
                                     .font(.caption.weight(.medium))
                                     .lineLimit(1)
-                                    .foregroundStyle(isAirPlay || player.directAirPlayConnectingID != nil ? Theme.accent : Theme.secondary)
+                                    .foregroundStyle(player.isCastingDLNA || isAirPlay || player.directAirPlayConnectingID != nil ? Theme.accent : Theme.secondary)
                                     .padding(.horizontal, 10).padding(.vertical, 4)
                                     .background(Theme.surface, in: Capsule())
                                     .overlay { Capsule().strokeBorder(Theme.border) }
                             }.buttonStyle(.plain)
-                                .help("选择 AirPlay 音箱")
+                                .help("选择 AirPlay 或 DLNA 音箱")
                                 .popover(isPresented: $showAirPlayPicker, arrowEdge: .bottom) {
                                     MacAirPlayPopover()
                                 }

@@ -142,7 +142,7 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            sources = [ROOT / "ios/Resona" / name for name in ("API.swift", "Lyrics.swift", "Offline.swift", "Player.swift", "TrackSelection.swift")]
+            sources = [ROOT / "ios/Resona" / name for name in ("API.swift", "Lyrics.swift", "Offline.swift", "Player.swift", "TrackSelection.swift", "DLNA.swift", "DLNAMediaRelay.swift")]
             executable = folder / "offline-tests"
             subprocess.run(["swiftc", "-swift-version", "5", *map(str, sources), str(ROOT / "ios/Tests/OfflineTests.swift"), "-o", str(executable)], check=True)
             subprocess.run([str(executable), str(audio), f"http://127.0.0.1:{server.server_port}/music"], check=True, timeout=60)

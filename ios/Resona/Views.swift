@@ -1019,9 +1019,9 @@ struct MiniPlayer: View {
                             Text(track.title).font(.subheadline.weight(.medium)).lineLimit(1).foregroundStyle(Theme.ink)
                             HStack(spacing: 5) {
                                 Text(track.artist).lineLimit(1)
-                                if player.activeOutput.kind == .airPlay || player.activeOutput.kind == .bluetooth {
+                                if player.isCastingDLNA || player.activeOutput.kind == .airPlay || player.activeOutput.kind == .bluetooth {
                                     Text("·").foregroundStyle(Theme.border)
-                                    Label(player.activeOutput.name, systemImage: player.activeOutput.kind.symbol)
+                                    Label(player.outputName, systemImage: player.outputSymbol)
                                         .lineLimit(1)
                                         .foregroundStyle(Theme.accent)
                                 }
@@ -1179,7 +1179,7 @@ struct NowPlayingView: View {
                         .background(Theme.surface, in: Capsule())
                         .overlay(Capsule().stroke(Theme.border))
                         Spacer()
-                        AirPlayRoutePicker(player: player).frame(width: 44, height: 44)
+                        AudioOutputPicker().frame(width: 44, height: 44)
                     }
                     if let track = player.current {
                         Group {
@@ -1193,13 +1193,14 @@ struct NowPlayingView: View {
                                 )
                                 .id(track.id)
                             } else {
-                                Artwork(path: track.artwork, radius: 18)
-                                    .shadow(color: .black.opacity(0.24), radius: 24, y: 14)
-                                    .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { showLyrics = true } }
+                                PlaybackRecord(playing: player.playing) {
+                                    Artwork(path: track.artwork, radius: 0)
+                                }
+                                .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { showLyrics = true } }
                             }
                         }
                         .frame(maxWidth: .infinity)
-                        .frame(height: min(geometry.size.width - 60, geometry.size.height * 0.43, 360))
+                        .frame(height: min((geometry.size.width - 60) * 1.22, geometry.size.height * 0.52, 420))
                         .contentShape(Rectangle())
                         .accessibilityAction(named: Text(showLyrics ? "显示海报" : "显示歌词")) { showLyrics.toggle() }
                         .accessibilityIdentifier("now-playing-artwork-lyrics")
@@ -1259,9 +1260,8 @@ struct NowPlayingView: View {
                             }.buttonStyle(.plain)
                                 .accessibilityLabel("倍速播放 · \(PlayerModel.formatPlaybackRate(player.playbackRate))")
                         }
-                        if player.activeOutput.kind == .airPlay || player.activeOutput.kind == .bluetooth {
-                            Label("\(player.activeOutput.kind.label) · \(player.activeOutput.name)",
-                                  systemImage: player.activeOutput.kind.symbol)
+                        if player.isCastingDLNA || player.activeOutput.kind == .airPlay || player.activeOutput.kind == .bluetooth {
+                            Label(player.outputName, systemImage: player.outputSymbol)
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(Theme.accent)
                                 .padding(.horizontal, 12).padding(.vertical, 5)

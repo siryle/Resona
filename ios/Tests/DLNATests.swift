@@ -1,0 +1,149 @@
+import AVFoundation
+import CryptoKit
+import Foundation
+
+@main
+struct DLNATests {
+    @MainActor static func main() async throws {
+        let media = URL(fileURLWithPath: CommandLine.arguments[1])
+        let base = URL(string: CommandLine.arguments[2])!
+        let data = try Data(contentsOf: media)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("resona-dlna-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let track = Track(id: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
+                          title: "Rock & Roll <Live>", artist: "A & B", albumArtist: "A & B", album: "Album",
+                          year: "2026", number: 1, disc: 1, duration: 60, format: "mp3", bitrate: 128000,
+                          sampleRate: 44100, artwork: "/cover", favorite: false)
+        let client = DLNAClient()
+        let device = try await client.device(at: base.appendingPathComponent("desc.xml"))
+        check(device.name == "Fixture & Speaker" && device.transportService.hasSuffix(":2"), "Namespaced XML and advertised service versions")
+        check(DLNAClient.location(in: "HTTP/1.1 200 OK\r\nLOCATION: \(base)/desc.xml\r\n") == device.location, "SSDP response parsing")
+        check(DLNAClient.location(in: "NOTIFY * HTTP/1.1\r\nLOCATION: \(base)/desc.xml\r\n") == nil, "Ignore non-response SSDP packets")
+        check(DLNAClient.time(3661.4) == "1:01:01" && DLNAClient.seconds("1:01:01.5") == 3661.5, "DLNA time round trip")
+        check(DLNAClient.seconds("NOT_IMPLEMENTED") == 0, "Unsupported position values")
+        for invalid in ["file:///tmp/a", "http://user@localhost/x", "http://localhost/x#fragment"] {
+            do { _ = try DLNAClient.httpURL(invalid); fatalError("Accepted unsafe device URL") } catch {}
+        }
+        do {
+            _ = try DLNAClient.parseDevice(Data("<!DOCTYPE root [<!ENTITY bad 'x'>]><root/>".utf8), location: device.location)
+            fatalError("Accepted a DTD")
+        } catch {}
+        check(DLNAMediaRelay.byteRange("bytes=4-10", size: 100)?.1 == 7, "Byte ranges")
+        check(DLNAMediaRelay.byteRange("bytes=-9", size: 5)?.1 == 5, "Suffix ranges")
+        check(DLNAMediaRelay.byteRange("bytes=99-", size: 100)?.1 == 1, "Open ranges")
+        check(DLNAMediaRelay.byteRange("bytes=100-", size: 100) == nil, "Reject unsatisfiable ranges")
+        check(DLNAMediaRelay.byteRange("bytes=0-1,3-4", size: 100) == nil, "Reject multipart ranges")
+
+        let session = Session(server: base.appendingPathComponent("music"), username: "fixture", token: "fixture-token")
+        let (ticket, _) = try await client.mediaTicket(track: track, session: session)
+        check(ticket.absoluteString == base.absoluteString + "/music/api/v1/dlna/media/ticket/song%20%26%20live.mp3", "Server media tickets preserve subpaths and escaping")
+        let relay = DLNAMediaRelay()
+        let (localURL, _) = try await relay.prepare(track: track, audio: media, cover: nil, session: nil, target: device.transportURL)
+        let (partial, response) = try await get(localURL, range: "bytes=4-10")
+        check(response.statusCode == 206 && partial == data.subdata(in: 4..<11), "Local relay Range streaming")
+        let (suffix, _) = try await get(localURL, range: "bytes=-5")
+        check(suffix == data.suffix(5), "Local suffix streaming")
+        let (_, head) = try await get(localURL, method: "HEAD")
+        check(head.value(forHTTPHeaderField: "Content-Length") == String(data.count), "HEAD length")
+        let (_, invalidRange) = try await get(localURL, range: "bytes=999999999-")
+        check(invalidRange.statusCode == 416, "Range validation")
+        let (_, unauthorized) = try await get(localURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("bad/audio.mp3"))
+        check(unauthorized.statusCode == 404, "Relay capability token")
+        let (remoteURL, coverURL) = try await relay.prepare(track: track, audio: nil, cover: nil, session: session, target: device.transportURL)
+        let (_, stale) = try await get(localURL)
+        check(stale.statusCode == 404, "Old media capabilities are revoked on track change")
+        let (proxied, proxyResponse) = try await get(remoteURL, range: "bytes=4-10")
+        check(proxied == partial && proxyResponse.statusCode == 206, "Authenticated remote relay preserves ranges")
+        let (artwork, _) = try await get(coverURL!)
+        check(artwork == Data("test-cover".utf8), "Authenticated remote artwork relay")
+        relay.close()
+
+        let store = OfflineStore(root: root)
+        try store.save(track, temporary: media, cover: nil, lyrics: nil)
+        let engine = AVPlayer()
+        let player = PlayerModel(downloads: store, cache: PlaybackCache(root: root.appendingPathComponent("cache")), player: engine)
+        player.volume = 0
+        await player.addDLNADevice(device.location.absoluteString)
+        check(player.dlnaDevices.count == 1, "Manual renderer registration")
+        player.selectDLNADevice(device)
+        player.play(track, queue: [track], session: nil, startPosition: 10)
+        try await wait { player.playing && !player.dlnaConnecting }
+        check(engine.rate == 0 && engine.currentItem == nil, "Casting never starts the local decoder")
+        var stats = try await stats(base)
+        let speakerURL = URL(string: stats["uri"] as! String)!
+        let (speakerAudio, _) = try await get(speakerURL, range: "bytes=4-10")
+        check(speakerAudio == partial, "Speaker can fetch the cast media")
+        check(stats["position"] as? String == "0:00:10", "Casting starts at the saved position")
+        player.setPlaybackRate(1.5)
+        player.volume = 0.37
+        player.seek(25)
+        try await wait {
+            let stats = try await self.stats(base)
+            return stats["position"] as? String == "0:00:25" && stats["volume"] as? Int == 37
+        }
+        stats = try await self.stats(base)
+        check(stats["volume"] as? Int == 37, "Remote volume")
+        player.pause()
+        try await wait { (try await self.stats(base))["transport"] as? String == "PAUSED_PLAYBACK" }
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        check(!player.playing && engine.rate == 0, "Pause and polling stay remote")
+        player.resume()
+        try await wait { player.playing }
+        player.mode = .repeatOne
+        try await post(base, "near-end")
+        try await wait { player.position >= 59 }
+        try await post(base, "reset-actions")
+        try await post(base, "complete")
+        try await wait { ((try await self.stats(base))["actions"] as? [String] ?? []).contains("SetAVTransportURI") }
+        try await wait { player.playing }
+        player.pause()
+        try await wait { (try await self.stats(base))["transport"] as? String == "PAUSED_PLAYBACK" }
+        player.selectDLNADevice(nil)
+        try await wait { engine.currentItem != nil }
+        check(!player.playing && engine.rate == 0, "Switching back preserves a user pause")
+        player.resume()
+        try await wait { engine.rate > 0 }
+        check(player.playbackRate == 1.5, "Casting preserves local playback rate preference")
+        player.selectDLNADevice(device)
+        try await wait { player.playing && !player.dlnaConnecting }
+        player.selectDLNADevice(nil)
+        try await wait { engine.rate > 0 }
+        check(!player.isCastingDLNA, "Active switch back resumes local audio")
+        player.selectDLNADevice(device)
+        player.play(track, queue: [track], session: session)
+        try await wait { player.playing && !player.dlnaConnecting }
+        let ticketStats = try await self.stats(base)
+        check((ticketStats["uri"] as? String)?.contains("/music/api/v1/dlna/media/ticket/") == true, "Online casting prefers server tickets over a foreground relay")
+        player.play(track, queue: [track], session: session)
+        player.stop()
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        check(!player.isCastingDLNA && !player.playing && player.current == nil && engine.rate == 0, "Stopping invalidates pending cast work")
+        print("PASS: Apple SSDP/XML/SOAP, local and authenticated media relay, capability tokens, ranges/HEAD, casting controls, queue repeat, paused/playing handoff and stale work cancellation")
+    }
+
+    static func check(_ value: Bool, _ message: String) { if !value { fatalError(message) } }
+
+    @MainActor static func wait(_ predicate: @MainActor () async throws -> Bool) async throws {
+        for _ in 0..<100 {
+            if try await predicate() { return }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        fatalError("Timed out waiting for DLNA playback state")
+    }
+
+    static func get(_ url: URL, method: String = "GET", range: String? = nil) async throws -> (Data, HTTPURLResponse) {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = 8
+        if let range { request.setValue(range, forHTTPHeaderField: "Range") }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        return (data, response as! HTTPURLResponse)
+    }
+
+    static func stats(_ base: URL) async throws -> [String: Any] {
+        let (data, _) = try await get(base.appendingPathComponent("stats"))
+        return try JSONSerialization.jsonObject(with: data) as! [String: Any]
+    }
+
+    static func post(_ base: URL, _ path: String) async throws { _ = try await get(base.appendingPathComponent(path), method: "POST") }
+}
