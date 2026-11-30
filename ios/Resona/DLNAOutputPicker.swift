@@ -94,8 +94,6 @@ struct DirectAirPlayOutputSection: View {
                 Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.updatesFrequently)
             }
-            Text("支持直连的音箱可在此点选；AirPlay 2 或需要配对的设备请使用系统列表。")
-                .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
         }
         .task { player.refreshDirectAirPlayDevices() }
     }
@@ -148,8 +146,6 @@ struct DLNAOutputSection: View {
                 Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.updatesFrequently)
             }
-            Text("本机与音箱需连接同一网络。投送以原速播放，音频格式需由音箱支持。本机中继播放时请保持 App 在前台。")
-                .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
         }
         .task { await player.scanDLNADevices(session: library.session) }
     }
@@ -232,7 +228,7 @@ struct AudioOutputPanel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     DirectAirPlayOutputSection()
-                    DisclosureGroup("更多设备（AirPlay 2 与蓝牙）") {
+                    DisclosureGroup("更多设备") {
                         AudioOutputDeviceLabel(name: player.activeOutput.name,
                                                symbol: "airplayaudio", detail: "打开系统设备列表",
                                                opensSystemPicker: true)
