@@ -81,9 +81,9 @@ def main():
             "UILaunchScreen": {},
             "UIApplicationSceneManifest": {"UIApplicationSupportsMultipleScenes": False},
         }))
-        audio = app / "song.mp3"
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
-                        "-t", "60", "-ac", "2", "-c:a", "libmp3lame", str(audio)], check=True)
+        for name, frequency in (("song", 440), ("song2", 523), ("song3", 659)):
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=frequency={frequency}:sample_rate=44100",
+                            "-t", "60", "-ac", "2", "-c:a", "libmp3lame", str(app / f"{name}.mp3")], check=True)
         sources = [ROOT / "ios/Resona" / name for name in ("API.swift", "Lyrics.swift", "Offline.swift", "Player.swift", "DLNA.swift", "DLNAMediaRelay.swift", "DLNAOutputPicker.swift", "RAOPOutput.swift")]
         executable = app / "ResonaAudioRouteTests"
         subprocess.run(["xcrun", "--sdk", "iphonesimulator", "swiftc", "-swift-version", "5", "-sdk", sdk,

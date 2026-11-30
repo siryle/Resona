@@ -46,6 +46,19 @@ struct AudioRouteTests: App {
             bitrate: 128000, sampleRate: 44100, artwork: nil, favorite: false
         )
         try store.save(track, temporary: media, cover: nil, lyrics: nil)
+        let siblings = try ["song2", "song3"].enumerated().map { index, name -> Track in
+            let url = Bundle.main.url(forResource: name, withExtension: "mp3")!
+            let bytes = try Data(contentsOf: url)
+            let item = Track(
+                id: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
+                title: "Route Test \(index + 2)", artist: "Resona", albumArtist: "Resona", album: "Tests",
+                year: "2026", number: index + 2, disc: 1, duration: 60, format: "mp3",
+                bitrate: 128000, sampleRate: 44100, artwork: nil, favorite: false
+            )
+            try store.save(item, temporary: url, cover: nil, lyrics: nil)
+            return item
+        }
+        try await playbackHistoryTests(store: store, queue: [track] + siblings)
         let engine = AVPlayer()
         let player = PlayerModel(downloads: store, cache: PlaybackCache(root: root.appendingPathComponent("cache")), player: engine)
         check(!engine.allowsExternalPlayback,
@@ -400,12 +413,57 @@ struct AudioRouteTests: App {
         model.stop()
     }
 
-    @MainActor private static func waitFor(_ condition: () -> Bool) async {
+    @MainActor private static func playbackHistoryTests(store: OfflineStore, queue: [Track]) async throws {
+        let first = queue[0], second = queue[1], third = queue[2]
+        let model = PlayerModel(downloads: store, cache: PlaybackCache(root: store.root.appendingPathComponent("history-cache")))
+        model.volume = 0
+
+        model.play(first, queue: queue, session: nil)
+        await waitFor { model.current?.id == first.id && model.playing }
+        model.play(third, queue: queue, session: nil)
+        await waitFor { model.current?.id == third.id && model.playing }
+        model.previous()
+        await waitFor("Previous must resume the previously played track") { model.current?.id == first.id }
+        check(model.playing, "Previous must resume the track that actually played before")
+
+        model.mode = .shuffle
+        model.play(first, queue: queue, session: nil)
+        await waitFor { model.current?.id == first.id }
+        model.next()
+        await waitFor { model.current?.id != first.id && model.playing }
+        let shuffled = model.current?.id
+        model.previous()
+        await waitFor("Shuffle previous must return to the played track") { model.current?.id == first.id }
+        check(model.current?.id == first.id, "Shuffle previous must not jump to a random or unplayed queue item (was \(shuffled ?? "nil"))")
+
+        model.mode = .sequential
+        model.play(second, queue: queue, session: nil)
+        await waitFor { model.current?.id == second.id }
+        model.seek(10)
+        await settle()
+        model.previous()
+        await settle()
+        check(model.current?.id == second.id && model.position < 3, "Previous after three seconds must restart the current track")
+
+        let fresh = PlayerModel(downloads: store, cache: PlaybackCache(root: store.root.appendingPathComponent("history-cache-2")))
+        fresh.volume = 0
+        fresh.play(third, queue: queue, session: nil)
+        await waitFor { fresh.current?.id == third.id }
+        fresh.previous()
+        await waitFor("Fallback previous without history") { fresh.current?.id == second.id }
+        check(fresh.current?.id == second.id, "Without playback history previous must fall back to the queue order")
+
+        fresh.stop()
+        model.stop()
+    }
+
+    @MainActor private static func waitFor(_ message: String = "Timed out waiting for direct AirPlay playback",
+                                           _ condition: () -> Bool) async {
         for _ in 0..<50 {
             if condition() { return }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        check(condition(), "Timed out waiting for direct AirPlay playback")
+        check(condition(), message)
     }
 
     static func check(_ condition: Bool, _ message: String) {

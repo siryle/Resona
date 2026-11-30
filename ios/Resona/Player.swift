@@ -267,6 +267,8 @@ final class PlayerModel: NSObject, ObservableObject {
     private var directAirPlay: (any DirectAirPlayBackend)?
     private var tapAttachTask: Task<Void, Never>?
     private var playbackRequested = false
+    private static let playHistoryLimit = 100
+    private var playHistory: [String] = []
     private var reachedEnd = false
     private var pendingSeekTarget: Double?
     private var seekGeneration = 0
@@ -526,10 +528,14 @@ final class PlayerModel: NSObject, ObservableObject {
         }
     }
 
-    func play(_ track: Track, queue: [Track], session: Session?, recovering: Bool = false, startPosition: Double = 0, autoplay: Bool = true) {
+    func play(_ track: Track, queue: [Track], session: Session?, recovering: Bool = false, startPosition: Double = 0, autoplay: Bool = true, recordingHistory: Bool = true) {
         if let session { cache.activate(session) }
         let local = localAudio(track)
         guard local != nil || session != nil else { error = "请在设置中连接服务器，或播放已下载的歌曲。"; return }
+        if recordingHistory, let previous = current, previous.id != track.id {
+            playHistory.append(previous.id)
+            if playHistory.count > Self.playHistoryLimit { playHistory.removeFirst(playHistory.count - Self.playHistoryLimit) }
+        }
         restored = true
         self.queue = session == nil ? queue.filter { localAudio($0) != nil } : queue
         self.session = session
@@ -734,8 +740,16 @@ final class PlayerModel: NSObject, ObservableObject {
 
     func previous() {
         guard let current, let index = queue.firstIndex(where: { $0.id == current.id }) else { return }
-        if position > 3 || index == 0 { seek(0) }
-        else { play(queue[index - 1], queue: queue, session: session) }
+        // Restart the current track first, like other players; a second press goes back in play order.
+        if position > 3 { seek(0); return }
+        while let id = playHistory.popLast() {
+            guard id != current.id else { continue }
+            if let target = queue.first(where: { $0.id == id }) {
+                play(target, queue: queue, session: session, recordingHistory: false)
+                return
+            }
+        }
+        if index == 0 { seek(0) } else { play(queue[index - 1], queue: queue, session: session, recordingHistory: false) }
     }
 
     func append(_ tracks: [Track], session: Session?) {
@@ -772,6 +786,7 @@ final class PlayerModel: NSObject, ObservableObject {
     }
 
     func stop() {
+        playHistory.removeAll()
         if let device = dlnaDevice {
             dlnaGeneration &+= 1
             dlnaPollTask?.cancel()
