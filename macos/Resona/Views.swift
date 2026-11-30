@@ -647,7 +647,6 @@ struct ServerSettings: View {
                 }
                 settingsSection("歌词与菜单栏") {
                     Toggle("桌面歌词", isOn: $desktop.desktopLyricsEnabled)
-                    explanation("在桌面上单行显示当前歌词，可拖动位置。")
                     Toggle("锁定桌面歌词（鼠标穿透）", isOn: $desktop.lyricsLocked)
                         .disabled(!desktop.desktopLyricsEnabled)
                     HStack(spacing: 16) {
@@ -660,7 +659,6 @@ struct ServerSettings: View {
                     Toggle("菜单栏歌词", isOn: $desktop.menuLyricsEnabled)
                     Toggle("菜单栏播控", isOn: $desktop.menuControlsEnabled)
                     Toggle("菜单栏图标", isOn: $desktop.menuIconEnabled)
-                    explanation("歌词在左、播控在右，默认整组放在无线等系统图标左侧。歌词、播控与 Resona 图标可独立开关。歌词区域固定，短句居中，长句随播放进度向左滚动。按住 ⌘ 可整体拖动，系统会记住位置。点击歌词或图标可打开播放面板；全部关闭后，可从此处或「播放」菜单重新开启。")
                 }.toggleStyle(.switch)
                 settingsSection("离线音乐") {
                     HStack {
@@ -668,7 +666,6 @@ struct ServerSettings: View {
                         Spacer()
                         Text("\(library.downloaded.count) 首").fontWeight(.medium).monospacedDigit()
                     }
-                    explanation("通过歌曲右侧菜单下载音频、海报和歌词。退出登录、登录过期或服务器离线后，下载内容仍保存在本机，可从「已下载」播放和删除。")
                 }
                 settingsSection("播放缓存") {
                     HStack {
