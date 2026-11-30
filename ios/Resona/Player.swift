@@ -3,6 +3,7 @@ import AVKit
 import MediaPlayer
 import SwiftUI
 #if os(iOS)
+import CallKit
 import UIKit
 typealias PlatformImage = UIImage
 #else
@@ -128,7 +129,7 @@ private struct PlaybackState: Codable {
 }
 
 @MainActor
-final class PlayerModel: ObservableObject {
+final class PlayerModel: NSObject, ObservableObject {
     static let supportedPlaybackRates: [Float] = (5...20).map { Float($0) / 10 }
 
     static func normalizePlaybackRate(_ value: Float) -> Float {
@@ -180,7 +181,7 @@ final class PlayerModel: ObservableObject {
                 return
             }
             player.defaultRate = playbackRate
-            if playing || player.timeControlStatus != .paused {
+            if (playing || player.timeControlStatus != .paused) && !interrupted && !callActive {
                 player.rate = playbackRate
             }
             updateNowPlaying()
@@ -215,6 +216,7 @@ final class PlayerModel: ObservableObject {
     private var lyricTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
     #if os(iOS)
+    private let callObserver = CXCallObserver()
     let nowPlayingSession: MPNowPlayingSession
     var nowPlayingInfoCenter: MPNowPlayingInfoCenter { nowPlayingSession.nowPlayingInfoCenter }
     #else
@@ -226,6 +228,7 @@ final class PlayerModel: ObservableObject {
     private var interruptionObserver: NSObjectProtocol?
     private var routeObserver: NSObjectProtocol?
     private var interrupted = false
+    private var callActive = false
     private var playbackObserver: NSKeyValueObservation?
     private var externalPlaybackObserver: NSKeyValueObservation?
     #if os(macOS)
@@ -260,6 +263,11 @@ final class PlayerModel: ObservableObject {
         }
         #else
         player.allowsExternalPlayback = true
+        #endif
+        super.init()
+        #if os(iOS)
+        callActive = callObserver.calls.contains { !$0.hasEnded }
+        callObserver.setDelegate(self, queue: .main)
         #endif
         player.volume = volume
         player.defaultRate = playbackRate
@@ -314,7 +322,7 @@ final class PlayerModel: ObservableObject {
                     self.interrupted = false
                     let shouldResume = self.playbackRequested &&
                         AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
-                    self.playbackRequested = false
+                    self.playbackRequested = shouldResume
                     if shouldResume { self.resume() }
                 }
             }
@@ -573,7 +581,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func resume() {
-        guard let current else { return }
+        guard !interrupted, !callActive, let current else { return }
         if player.currentItem == nil {
             play(current, queue: queue, session: session, startPosition: position)
             return
@@ -782,7 +790,24 @@ final class PlayerModel: ObservableObject {
         nowPlayingSession.becomeActiveIfPossible()
     }
 
+    func handleCallStateChanged(active: Bool) {
+        guard callActive != active else { return }
+        callActive = active
+        if active {
+            // Some VoIP calls change call state without a matching audio interruption.
+            player.pause()
+            playing = false
+            updateNowPlaying()
+        } else if playbackRequested && !interrupted {
+            resume()
+        }
+    }
+
     func prepareForAudioRouteSelection() {
+        guard !interrupted, !callActive else {
+            refreshAudioOutputs()
+            return
+        }
         try? configureAudioSession()
         if current != nil {
             try? AVAudioSession.sharedInstance().setActive(true)
@@ -1087,3 +1112,14 @@ final class PlayerModel: ObservableObject {
     }
     #endif
 }
+
+#if os(iOS)
+extension PlayerModel: CXCallObserverDelegate {
+    nonisolated func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.handleCallStateChanged(active: self.callObserver.calls.contains { !$0.hasEnded })
+        }
+    }
+}
+#endif
