@@ -82,115 +82,43 @@ struct MacAirPlayPopover: View {
 
     var body: some View {
         ScrollView {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("AirPlay")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Theme.secondary)
-                Spacer()
-                Button {
-                    player.refreshDirectAirPlayDevices()
-                } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Theme.accent)
-            }
-
-            if player.directAirPlayOutputs.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "airplayaudio")
-                        .font(.system(size: 14))
-                        .foregroundStyle(Theme.secondary)
-                    Text("未发现局域网 AirPlay 音箱")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.muted)
-                }
-                .padding(.vertical, 6)
-            } else {
-                VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: 12) {
+                    AudioOutputSectionHeader(title: "AirPlay") { player.refreshDirectAirPlayDevices() }
+                    if player.directAirPlayOutputs.isEmpty {
+                        Text("未发现局域网 AirPlay 音箱")
+                            .font(.subheadline).foregroundStyle(Theme.muted).padding(.vertical, 6)
+                    }
                     ForEach(player.directAirPlayOutputs) { device in
-                        let isSelected = player.directAirPlayID == device.id
-                        let isConnecting = player.directAirPlayConnectingID == device.id
+                        let selected = player.directAirPlayID == device.id
+                        let connecting = player.directAirPlayConnectingID == device.id
                         Button {
-                            if isSelected {
-                                player.disconnectDirectAirPlay()
-                            } else {
-                                player.selectDirectAirPlay(device.id)
-                            }
+                            if selected { player.disconnectDirectAirPlay() }
+                            else { player.selectDirectAirPlay(device.id) }
                         } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "airplayaudio")
-                                    .font(.system(size: 13))
-                                    .frame(width: 18)
-                                    .foregroundStyle(isSelected || isConnecting ? Theme.accent : Theme.secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(device.name)
-                                        .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                                        .lineLimit(1)
-                                    Text(isConnecting ? "正在连接…" : (isSelected ? "已连接 · 点击断开" : "点击投送"))
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(Theme.muted)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 0)
-                                if isConnecting {
-                                    ProgressView().controlSize(.small)
-                                } else if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(Theme.accent)
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(isSelected ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: 8))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                            AudioOutputDeviceLabel(name: device.name, symbol: "airplayaudio",
+                                                   detail: connecting ? "正在连接…" : selected ? "已连接 · 点击断开" : "点击投送",
+                                                   selected: selected, connecting: connecting)
+                        }.buttonStyle(.plain)
+                    }
+                    if player.directAirPlayID != nil {
+                        Button("断开连接，切回本机播放") { player.disconnectDirectAirPlay() }
+                            .buttonStyle(.plain).font(.subheadline).foregroundStyle(Theme.accent).frame(minHeight: 32)
+                    }
+                    HStack {
+                        Text("系统 AirPlay 设备列表").font(.subheadline)
+                        Spacer()
+                        MacAirPlayPicker(player: player).frame(width: 32, height: 32)
+                    }.foregroundStyle(Theme.secondary)
+                    if let error = player.directAirPlayError {
+                        Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                     }
                 }
-            }
-
-            if player.directAirPlayID != nil {
                 Divider()
-                Button {
-                    player.disconnectDirectAirPlay()
-                } label: {
-                    Label("断开连接，切回本机播放", systemImage: "speaker.wave.2")
-                        .font(.system(size: 12))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.borderless)
-                .foregroundStyle(Theme.accent)
-            }
-
-            if player.hasAirPlay2Targets {
-                Divider()
-                HStack {
-                    Text("其他 AirPlay 2 设备")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Theme.secondary)
-                    Spacer()
-                    MacAirPlayPicker(player: player)
-                        .frame(width: 24, height: 24)
-                }
-            }
-
-            Divider()
-            DLNAOutputSection()
-
-            if let directError = player.directAirPlayError, !directError.isEmpty {
-                Text(directError)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+                DLNAOutputSection()
+            }.padding(20)
         }
-        .padding(14)
-        }
-        .frame(width: 320, height: 480)
+        .frame(width: 340, height: 480)
         .foregroundStyle(Theme.ink)
         .background(Theme.surface)
         .onAppear {

@@ -15,6 +15,14 @@ struct DLNATests {
                           year: "2026", number: 1, disc: 1, duration: 60, format: "mp3", bitrate: 128000,
                           sampleRate: 44100, artwork: "/cover", favorite: false)
         let client = DLNAClient()
+        let ssdpPort = UInt16(CommandLine.arguments[3])!
+        let discovery = await Task.detached {
+            DLNAClient.discoverLocations(host: "127.0.0.1", port: ssdpPort, timeout: 2, interfaces: ["127.0.0.1"])
+        }.value
+        check(discovery.locations == [base.appendingPathComponent("desc.xml")], "SSDP sends requests and receives unicast replies on the bound interface")
+        check(discovery.failure == nil, "Loopback discovery must not silently fail")
+        let unavailable = DLNAClient.discoverLocations(interfaces: [])
+        check(unavailable.failure != nil, "Missing interfaces produce an actionable failure")
         let device = try await client.device(at: base.appendingPathComponent("desc.xml"))
         check(device.name == "Fixture & Speaker" && device.transportService.hasSuffix(":2"), "Namespaced XML and advertised service versions")
         check(DLNAClient.location(in: "HTTP/1.1 200 OK\r\nLOCATION: \(base)/desc.xml\r\n") == device.location, "SSDP response parsing")
@@ -35,6 +43,13 @@ struct DLNATests {
         check(DLNAMediaRelay.byteRange("bytes=0-1,3-4", size: 100) == nil, "Reject multipart ranges")
 
         let session = Session(server: base.appendingPathComponent("music"), username: "fixture", token: "fixture-token")
+        let discovered = await client.discover(session: session)
+        check(discovered.devices.contains(where: { $0.id == device.id }), "Server-assisted discovery forces a fresh authenticated scan")
+        let unavailableSession = Session(server: base.appendingPathComponent("unavailable"), username: session.username, token: session.token)
+        let failedDiscovery = await client.discover(session: unavailableSession)
+        if failedDiscovery.devices.isEmpty {
+            check(failedDiscovery.message?.contains("服务端辅助搜索失败") == true, "Discovery errors must not be hidden as an empty list")
+        }
         let (ticket, _) = try await client.mediaTicket(track: track, session: session)
         check(ticket.absoluteString == base.absoluteString + "/music/api/v1/dlna/media/ticket/song%20%26%20live.mp3", "Server media tickets preserve subpaths and escaping")
         let relay = DLNAMediaRelay()

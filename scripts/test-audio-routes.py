@@ -75,13 +75,15 @@ def main():
             "LSRequiresIPhoneOS": True,
             "UIDeviceFamily": [1],
             "UIBackgroundModes": ["audio"],
+            "NSLocalNetworkUsageDescription": "Test local speaker discovery.",
+            "NSBonjourServices": ["_http._tcp"],
             "UILaunchScreen": {},
             "UIApplicationSceneManifest": {"UIApplicationSupportsMultipleScenes": False},
         }))
         audio = app / "song.mp3"
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
                         "-t", "60", "-c:a", "libmp3lame", str(audio)], check=True)
-        sources = [ROOT / "ios/Resona" / name for name in ("API.swift", "Lyrics.swift", "Offline.swift", "Player.swift", "DLNA.swift", "DLNAMediaRelay.swift")]
+        sources = [ROOT / "ios/Resona" / name for name in ("API.swift", "Lyrics.swift", "Offline.swift", "Player.swift", "DLNA.swift", "DLNAMediaRelay.swift", "DLNAOutputPicker.swift")]
         executable = app / "ResonaAudioRouteTests"
         subprocess.run(["xcrun", "--sdk", "iphonesimulator", "swiftc", "-swift-version", "5", "-sdk", sdk,
                         "-target", f"{platform.machine()}-apple-ios17.0-simulator", *map(str, sources),

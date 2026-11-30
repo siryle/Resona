@@ -4,6 +4,17 @@ import Foundation
 import MediaPlayer
 import SwiftUI
 
+// Test-host colors for shared output views; the application theme is not part of this runner.
+enum Theme {
+    static let ink = Color.primary
+    static let secondary = Color.secondary
+    static let muted = Color.secondary
+    static let accent = Color.orange
+    static let selected = Color.orange.opacity(0.1)
+    static let surface = Color.clear
+    static let paper = Color.clear
+}
+
 @main
 struct AudioRouteTests: App {
     var body: some Scene {
@@ -74,9 +85,22 @@ struct AudioRouteTests: App {
               "Now Playing info must identify audio media type while playing")
         check(((playingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? NSNumber)?.doubleValue ?? 0) > 0,
               "Now Playing info must report a positive playback rate while playing")
-        player.prepareForAudioRouteSelection()
-        check(session.category == .playback && session.routeSharingPolicy == .default,
-              "Manual route selection must preserve the playback audio category")
+        let picker = FullWidthAirPlayRoutePickerView(frame: CGRect(x: 0, y: 0, width: 320, height: 64))
+        picker.fullWidth = true
+        var prepared = false
+        picker.onPrepare = { prepared = true; player.prepareForAudioRouteSelection() }
+        picker.layoutIfNeeded()
+        guard let routeButton = picker.subviews.compactMap({ $0 as? UIButton }).first else {
+            fatalError("System AirPlay route button was not installed")
+        }
+        check(routeButton.frame == picker.bounds, "The entire AirPlay row must be tappable")
+        for point in [CGPoint(x: 8, y: 32), CGPoint(x: 160, y: 32), CGPoint(x: 312, y: 32)] {
+            check(picker.hitTest(point, with: nil) === routeButton, "AirPlay row taps must reach Apple's route control")
+        }
+        routeButton.sendActions(for: .touchDown)
+        check(prepared, "Manual route activation must happen before the system picker opens")
+        check(session.category == .playback && session.routeSharingPolicy == .longFormAudio,
+              "Only explicit route selection should enable the long-form audio route")
         check(player.nowPlayingSession.automaticallyPublishesNowPlayingInfo,
               "Route selection prep must preserve automatic Now Playing publication while playing")
         check(player.nowPlayingInfoCenter.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String == track.title,
@@ -103,8 +127,8 @@ struct AudioRouteTests: App {
         check(((pausedCenter.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? NSNumber)?.doubleValue ?? -1) == 0,
               "Paused audio must report playback rate 0")
         player.prepareForAudioRouteSelection()
-        check(session.category == .playback && session.routeSharingPolicy == .default,
-              "Manual route selection while paused must preserve the playback audio category")
+        check(session.category == .playback && session.routeSharingPolicy == .longFormAudio,
+              "Manual route selection while paused must keep AirPlay audio routing available")
         check(player.nowPlayingInfoCenter.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String == track.title,
               "Route selection prep must preserve track metadata while paused")
         check(((player.nowPlayingInfoCenter.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? NSNumber)?.doubleValue ?? -1) == 0,

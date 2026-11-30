@@ -202,6 +202,7 @@ final class PlayerModel: NSObject, ObservableObject {
     @Published private(set) var dlnaConnecting = false
     @Published private(set) var dlnaDevice: DLNADevice?
     @Published private(set) var dlnaError: String?
+    @Published private(set) var dlnaDiscoveryMessage: String?
     var isCastingDLNA: Bool { dlnaDevice != nil }
     var outputName: String { dlnaDevice.map { "DLNA · \($0.name)" } ?? activeOutput.name }
     var outputSymbol: String { isCastingDLNA ? "hifispeaker.fill" : activeOutput.kind.symbol }
@@ -244,6 +245,7 @@ final class PlayerModel: NSObject, ObservableObject {
     private var artworkTask: Task<Void, Never>?
     #if os(iOS)
     private let callObserver = CXCallObserver()
+    private var manualAudioRouting = false
     let nowPlayingSession: MPNowPlayingSession
     var nowPlayingInfoCenter: MPNowPlayingInfoCenter { nowPlayingSession.nowPlayingInfoCenter }
     #else
@@ -854,14 +856,15 @@ final class PlayerModel: NSObject, ObservableObject {
     }
 
     #if os(iOS)
-    private func configureAudioSession() throws {
+    private func configureAudioSession(forRouting: Bool = false) throws {
         let audioSession = AVAudioSession.sharedInstance()
+        let policy: AVAudioSession.RouteSharingPolicy = forRouting || manualAudioRouting ? .longFormAudio : .default
         if audioSession.category == .playback,
            audioSession.mode == .default,
-           audioSession.routeSharingPolicy == .default {
+           audioSession.routeSharingPolicy == policy {
             return
         }
-        try audioSession.setCategory(.playback, mode: .default, policy: .default)
+        try audioSession.setCategory(.playback, mode: .default, policy: policy)
     }
 
     private func activateNowPlayingSession(manually: Bool = false) {
@@ -889,12 +892,15 @@ final class PlayerModel: NSObject, ObservableObject {
             refreshAudioOutputs()
             return
         }
-        try? configureAudioSession()
-        if current != nil {
-            try? AVAudioSession.sharedInstance().setActive(true)
-            activateNowPlayingSession(manually: true)
-            updateNowPlaying()
-        }
+        do {
+            try configureAudioSession(forRouting: true)
+            try AVAudioSession.sharedInstance().setActive(true)
+            manualAudioRouting = true
+            if current != nil {
+                activateNowPlayingSession(manually: true)
+                updateNowPlaying()
+            }
+        } catch { self.error = "无法打开音频输出：\(error.localizedDescription)" }
         refreshAudioOutputs()
     }
 
@@ -1202,10 +1208,12 @@ extension PlayerModel {
         guard !dlnaScanning else { return }
         dlnaScanning = true
         dlnaError = nil
+        dlnaDiscoveryMessage = nil
         defer { dlnaScanning = false }
-        let found = await dlnaClient.discover(session: session)
+        let result = await dlnaClient.discover(session: session)
+        dlnaDiscoveryMessage = result.message
         var merged = Dictionary(dlnaDevices.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for device in found { merged[device.id] = device }
+        for device in result.devices { merged[device.id] = device }
         dlnaDevices = merged.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
@@ -1217,6 +1225,7 @@ extension PlayerModel {
             dlnaDevices.append(device)
             dlnaDevices.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             dlnaError = nil
+            dlnaDiscoveryMessage = nil
         } catch { dlnaError = error.localizedDescription }
     }
 

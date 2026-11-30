@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise shared Apple DLNA playback against a real HTTP/SOAP renderer fixture."""
 import json
+import socket
 import subprocess
 import tempfile
 import threading
@@ -47,6 +48,11 @@ def main():
                     <controlURL>/transport</controlURL></service><service>
                     <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
                     <controlURL>/rendering</controlURL></service></serviceList></device></root>''', content_type="text/xml")
+                elif self.path == "/music/api/v1/dlna/devices?refresh=1":
+                    if self.headers.get("Authorization") != "Bearer fixture-token":
+                        return self.respond({}, status=401)
+                    location = f"http://127.0.0.1:{self.server.server_port}/desc.xml"
+                    self.respond({"items": [{"location": location}]})
                 elif self.path == "/stats":
                     with lock:
                         self.respond(state)
@@ -117,13 +123,39 @@ def main():
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        ssdp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ssdp.bind(("127.0.0.1", 0))
+        ssdp.settimeout(0.2)
+        stopping = threading.Event()
+        searches = set()
+
+        def respond_ssdp():
+            while not stopping.is_set():
+                try:
+                    packet, sender = ssdp.recvfrom(8192)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                text = packet.decode()
+                assert text.startswith("M-SEARCH * HTTP/1.1\r\n")
+                searches.add(next(line[4:] for line in text.split("\r\n") if line.startswith("ST: ")))
+                response = (f"HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:{server.server_port}/desc.xml\r\n\r\n").encode()
+                ssdp.sendto(response, sender)
+
+        thread = threading.Thread(target=respond_ssdp, daemon=True)
+        thread.start()
         try:
             names = ("API.swift", "Player.swift", "Lyrics.swift", "Offline.swift", "TrackSelection.swift", "DLNA.swift", "DLNAMediaRelay.swift")
             executable = folder / "dlna-tests"
             subprocess.run(["swiftc", "-swift-version", "5", *[str(ROOT / "ios/Resona" / name) for name in names],
                             str(ROOT / "ios/Tests/DLNATests.swift"), "-o", str(executable)], check=True)
-            subprocess.run([str(executable), str(audio), f"http://127.0.0.1:{server.server_port}"], check=True, timeout=120)
+            subprocess.run([str(executable), str(audio), f"http://127.0.0.1:{server.server_port}", str(ssdp.getsockname()[1])], check=True, timeout=120)
+            assert "ssdp:all" in searches and len(searches) == 3, searches
         finally:
+            stopping.set()
+            thread.join(timeout=2)
+            ssdp.close()
             server.shutdown()
             server.server_close()
 
