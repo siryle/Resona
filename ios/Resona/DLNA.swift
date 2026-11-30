@@ -83,13 +83,14 @@ final class DLNAClient {
     }
 
     static func location(in packet: String) -> URL? {
-        let lines = packet.components(separatedBy: "\r\n")
-        guard lines.first?.uppercased().hasPrefix("HTTP/1.1 200") == true else { return nil }
+        let lines = packet.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let status = (lines.first ?? "").split(whereSeparator: \.isWhitespace)
+        guard status.count >= 2, ["HTTP/1.0", "HTTP/1.1"].contains(status[0].uppercased()), status[1] == "200" else { return nil }
         for line in lines.dropFirst() {
+            if line.isEmpty { break }
             let parts = line.split(separator: ":", maxSplits: 1)
-            if parts.count == 2, parts[0].lowercased() == "location" {
-                return try? httpURL(parts[1].trimmingCharacters(in: .whitespaces))
-            }
+            if parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "location",
+               let url = try? httpURL(parts[1].trimmingCharacters(in: .whitespaces)) { return url }
         }
         return nil
     }
@@ -150,6 +151,24 @@ final class DLNAClient {
         return (media, cover)
     }
 
+    func isDirectMediaURL(_ url: URL) async -> Bool {
+        guard url.scheme?.lowercased() == "http" else { return false }
+        var request = URLRequest(url: url)
+        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        request.timeoutInterval = 6
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        do {
+            let (bytes, response) = try await URLSession.shared.bytes(for: request)
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse,
+                  [200, 206].contains(http.statusCode), http.url == url else { return false }
+            let mime = http.mimeType?.lowercased() ?? ""
+            guard mime.hasPrefix("audio/") || mime == "application/octet-stream" else { return false }
+            var iterator = bytes.makeAsyncIterator()
+            return try await iterator.next() != nil
+        } catch { return false }
+    }
+
     func device(at url: URL) async throws -> DLNADevice {
         var request = URLRequest(url: try Self.httpURL(url.absoluteString))
         request.timeoutInterval = 6
@@ -165,7 +184,16 @@ final class DLNAClient {
         browser.start(queue: .global(qos: .utility))
         defer { browser.cancel() }
         #endif
-        async let local = Task.detached { Self.discoverLocations() }.value
+        async let local = Task.detached {
+            var result = Self.discoverLocations()
+            if result.locations.isEmpty {
+                let unicast = Self.discoverLocations(unicast: true)
+                result.locations.formUnion(unicast.locations)
+                if !unicast.locations.isEmpty { result.failure = nil }
+                else if let failure = unicast.failure { result.failure = failure }
+            }
+            return result
+        }.value
         var urls: Set<URL> = []
         var serverFailure: String?
         if let session {
@@ -201,23 +229,46 @@ final class DLNAClient {
             if let serverFailure { messages.append(serverFailure) }
             if !urls.isEmpty { messages.append("发现了设备地址，但无法读取描述。请允许本地网络访问，并确认本机和音箱可互相连接。") }
             #if os(iOS)
-            messages.append("请在系统设置中允许 Resona 访问本地网络。直接 SSDP 搜索还需要签名包含组播权限；也可通过同网服务端辅助搜索或手动添加设备地址。")
+            messages.append("已尝试组播及当前网段的单播搜索。请确认本地网络授权已开启，手机与音箱在同一 Wi-Fi，且路由器未启用设备隔离。部分设备仅响应组播，需要签名授权；也可由同网服务端辅助发现。")
             #endif
         }
         return DLNADiscoveryResult(devices: devices, message: messages.isEmpty ? nil : messages.joined(separator: "\n"))
     }
 
+    static func unicastTargets(address: String, netmask: String) -> [String] {
+        func number(_ text: String) -> UInt32? {
+            var value = in_addr()
+            guard inet_pton(AF_INET, text, &value) == 1 else { return nil }
+            return UInt32(bigEndian: value.s_addr)
+        }
+        guard let ip = number(address), let originalMask = number(netmask), originalMask != 0,
+              (~originalMask & ((~originalMask) &+ 1)) == 0 else { return [] }
+        let a = ip >> 24, b = ip >> 16 & 255
+        guard a == 10 || (a == 172 && (16...31).contains(b)) || (a == 192 && b == 168) else { return [] }
+        // shortcut: limit large LANs to the local /24; use server-assisted discovery across wider subnets.
+        let mask = originalMask | 0xFFFFFF00
+        let network = ip & mask, broadcast = network | ~mask
+        guard broadcast > network + 1 else { return [] }
+        return ((network + 1)..<broadcast).filter { $0 != ip }.map {
+            "\($0 >> 24).\($0 >> 16 & 255).\($0 >> 8 & 255).\($0 & 255)"
+        }
+    }
+
     static func discoverLocations(host: String = "239.255.255.250", port: UInt16 = 1900,
-                                  timeout: TimeInterval = 4, interfaces: [String]? = nil) -> SSDPDiscoveryResult {
+                                  timeout: TimeInterval = 4, interfaces: [String]? = nil,
+                                  unicast: Bool = false) -> SSDPDiscoveryResult {
         var result = SSDPDiscoveryResult()
-        let addresses = interfaces ?? multicastInterfaces()
+        let available = discoveryInterfaces()
+        let addresses = interfaces ?? available.filter { unicast || $0.multicast }.map(\.address)
         guard !addresses.isEmpty else {
             result.failure = "没有可用的局域网接口，请连接 Wi-Fi 后重试。"
             return result
         }
-        var sockets: [Int32] = []
-        defer { sockets.forEach { close($0) } }
+        var channels: [(fd: Int32, targets: [String])] = []
+        defer { channels.forEach { close($0.fd) } }
         for raw in addresses {
+            let targets = unicast && host == "239.255.255.250" ? unicastTargets(address: raw, netmask: available.first { $0.address == raw }?.netmask ?? "255.255.255.0") : [host]
+            guard !targets.isEmpty else { continue }
             let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
             guard fd >= 0 else { result.failure = "无法创建发现连接：\(String(cString: strerror(errno)))"; continue }
             var local = sockaddr_in()
@@ -232,74 +283,89 @@ final class DLNAClient {
                 close(fd)
                 continue
             }
-            var interface = local.sin_addr
-            var ttl: UInt8 = 2
-            guard setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &interface, socklen_t(MemoryLayout<in_addr>.size)) == 0,
-                  setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, socklen_t(MemoryLayout<UInt8>.size)) == 0 else {
-                result.failure = "无法配置组播发现：\(String(cString: strerror(errno)))"
-                close(fd)
-                continue
+            if !unicast && host == "239.255.255.250" {
+                var interface = local.sin_addr
+                var ttl: UInt8 = 2
+                guard setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &interface, socklen_t(MemoryLayout<in_addr>.size)) == 0,
+                      setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, socklen_t(MemoryLayout<UInt8>.size)) == 0 else {
+                    result.failure = "无法配置组播发现：\(String(cString: strerror(errno)))"
+                    close(fd)
+                    continue
+                }
             }
+            var sendBuffer: Int32 = 256 * 1024
+            _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sendBuffer, socklen_t(MemoryLayout<Int32>.size))
             _ = fcntl(fd, F_SETFL, O_NONBLOCK)
-            sockets.append(fd)
+            channels.append((fd, targets))
         }
-        var target = sockaddr_in()
-        target.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        target.sin_family = sa_family_t(AF_INET)
-        target.sin_port = port.bigEndian
-        guard inet_pton(AF_INET, host, &target.sin_addr) == 1 else {
-            result.failure = "组播目标地址无效"
-            return result
-        }
-        let services = [rendererType, transportService, "ssdp:all"]
-        let deadline = Date().addingTimeInterval(timeout)
+        let services = unicast ? [rendererType, transportService] : [rendererType, transportService, "ssdp:all"]
+        let deadline = Date().addingTimeInterval(unicast && host == "239.255.255.250" ? max(timeout, 6) : timeout)
         var nextSearch = Date.distantPast
+        var targetIndex = 0
         var buffer = [UInt8](repeating: 0, count: 8192)
-        while !sockets.isEmpty && Date() < deadline && !Task.isCancelled && result.locations.count < 64 {
+        while !channels.isEmpty && Date() < deadline && !Task.isCancelled && result.locations.count < 64 {
             if Date() >= nextSearch {
-                for fd in sockets {
-                    for service in services {
-                        let packet = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: \(service)\r\n\r\n"
-                        let sent = packet.withCString { bytes in
-                            withUnsafePointer(to: &target) { pointer in
-                                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                                    sendto(fd, bytes, strlen(bytes), 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                var sentAny = false
+                for channel in channels {
+                    let targets = unicast ? Array(channel.targets.dropFirst(targetIndex).prefix(8)) : channel.targets
+                    for host in targets {
+                        var target = sockaddr_in()
+                        target.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                        target.sin_family = sa_family_t(AF_INET)
+                        target.sin_port = port.bigEndian
+                        guard inet_pton(AF_INET, host, &target.sin_addr) == 1 else { continue }
+                        for service in services {
+                            let packet = "M-SEARCH * HTTP/1.1\r\nHOST: \(host):\(port)\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: \(service)\r\n\r\n"
+                            let sent = packet.withCString { bytes in
+                                withUnsafePointer(to: &target) { pointer in
+                                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                        sendto(channel.fd, bytes, strlen(bytes), 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                                    }
                                 }
                             }
+                            if sent >= 0 { sentAny = true }
+                            else if errno != EAGAIN && errno != ENOBUFS {
+                                result.failure = "\(unicast ? "单播" : "组播")搜索请求失败：\(String(cString: strerror(errno)))"
+                            }
                         }
-                        if sent < 0 { result.failure = "局域网发现请求被系统或网络拒绝：\(String(cString: strerror(errno)))" }
                     }
                 }
-                nextSearch = Date().addingTimeInterval(1.5)
+                if !unicast && !sentAny && result.failure != nil { break }
+                targetIndex += unicast ? 8 : 0
+                nextSearch = Date().addingTimeInterval(unicast ? 0.1 : 1.5)
             }
-            var descriptors = sockets.map { pollfd(fd: $0, events: Int16(POLLIN), revents: 0) }
+            var descriptors = channels.map { pollfd(fd: $0.fd, events: Int16(POLLIN), revents: 0) }
             guard poll(&descriptors, nfds_t(descriptors.count), 100) > 0 else { continue }
             for descriptor in descriptors where descriptor.revents & Int16(POLLIN) != 0 {
                 let count = recv(descriptor.fd, &buffer, buffer.count, 0)
                 if count > 0, let url = location(in: String(decoding: buffer.prefix(count), as: UTF8.self)) { result.locations.insert(url) }
             }
         }
+        if unicast && channels.isEmpty { result.failure = "没有可执行单播搜索的私有 IPv4 网段。" }
         return result
     }
 
-    private static func multicastInterfaces() -> [String] {
+    private static func discoveryInterfaces() -> [(address: String, netmask: String, multicast: Bool)] {
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0 else { return [] }
         defer { freeifaddrs(list) }
-        var result: Set<String> = []
+        var result: [(address: String, netmask: String, multicast: Bool)] = []
         var current = list
         while let entry = current {
             current = entry.pointee.ifa_next
             let flags = entry.pointee.ifa_flags
-            guard flags & UInt32(IFF_UP) != 0, flags & UInt32(IFF_MULTICAST) != 0,
+            guard flags & UInt32(IFF_UP) != 0,
                   flags & UInt32(IFF_LOOPBACK | IFF_POINTOPOINT) == 0,
-                  let address = entry.pointee.ifa_addr, address.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+                  let address = entry.pointee.ifa_addr, address.pointee.sa_family == sa_family_t(AF_INET),
+                  let mask = entry.pointee.ifa_netmask, mask.pointee.sa_family == sa_family_t(AF_INET) else { continue }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            if getnameinfo(address, socklen_t(MemoryLayout<sockaddr_in>.size), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
-                result.insert(String(cString: host))
+            var netmask = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(address, socklen_t(MemoryLayout<sockaddr_in>.size), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0,
+               getnameinfo(mask, socklen_t(MemoryLayout<sockaddr_in>.size), &netmask, socklen_t(netmask.count), nil, 0, NI_NUMERICHOST) == 0 {
+                result.append((String(cString: host), String(cString: netmask), flags & UInt32(IFF_MULTICAST) != 0))
             }
         }
-        return result.sorted()
+        return result
     }
 
     static func escape(_ string: String) -> String {

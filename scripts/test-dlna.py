@@ -19,7 +19,7 @@ def main():
                         "-t", "60", "-c:a", "libmp3lame", str(audio)], check=True)
         data = audio.read_bytes()
         cover = b"test-cover"
-        state = {"transport": "STOPPED", "position": "0:00:00", "duration": "0:01:00", "uri": "", "actions": []}
+        state = {"transport": "STOPPED", "position": "0:00:00", "duration": "0:01:00", "uri": "", "actions": [], "ticket_mode": "direct", "redirect_stream": False}
         lock = threading.Lock()
 
         class Handler(BaseHTTPRequestHandler):
@@ -35,7 +35,10 @@ def main():
                     self.send_header(name, value)
                 self.end_headers()
                 if self.command != "HEAD":
-                    self.wfile.write(payload)
+                    try:
+                        self.wfile.write(payload)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass  # Media probes deliberately stop reading after the first byte.
 
             def do_HEAD(self):
                 self.do_GET()
@@ -57,10 +60,32 @@ def main():
                     with lock:
                         self.respond(state)
                 elif self.path.startswith("/music/api/v1/dlna/media/"):
-                    self.respond(data, content_type="audio/mpeg")
+                    mode = state["ticket_mode"]
+                    if mode == "redirect":
+                        self.respond(b"", status=302, headers={"Location": "/cdn/audio"})
+                    elif mode == "html":
+                        self.respond(b"<html>not audio</html>", content_type="text/html")
+                    elif mode == "denied":
+                        self.respond({}, status=403)
+                    elif mode == "empty":
+                        self.respond(b"", content_type="audio/mpeg")
+                    else:
+                        self.respond(data, content_type="audio/mpeg")
+                elif self.path == "/cdn/audio":
+                    assert self.headers.get("Authorization") is None, "Account tokens must not reach redirected media hosts"
+                    assert self.headers.get("Cookie") is None, "Cookies must not reach redirected media hosts"
+                    raw_range = self.headers.get("Range")
+                    if raw_range in ("bytes=4-10", "bytes=0-0"):
+                        start, end = (4, 10) if raw_range == "bytes=4-10" else (0, 0)
+                        self.respond(data[start:end + 1], status=206, content_type="audio/mpeg",
+                                     headers={"Content-Range": f"bytes {start}-{end}/{len(data)}"})
+                    else:
+                        self.respond(data, content_type="audio/mpeg")
                 elif self.path.startswith("/music/api/v1/tracks/"):
                     if self.headers.get("Authorization") != "Bearer fixture-token":
                         return self.respond({}, status=401)
+                    if self.path.endswith("/stream") and state["redirect_stream"]:
+                        return self.respond(b"", status=302, headers={"Location": "/cdn/audio"})
                     payload = cover if self.path.endswith("/cover") else data
                     content_type = "image/jpeg" if self.path.endswith("/cover") else "audio/mpeg"
                     raw_range = self.headers.get("Range")
@@ -73,6 +98,16 @@ def main():
                     self.respond({}, status=404)
 
             def do_POST(self):
+                if self.path.startswith("/ticket-mode/"):
+                    mode = self.path.rsplit("/", 1)[-1]
+                    assert mode in ("direct", "redirect", "html", "denied", "empty")
+                    with lock:
+                        state["ticket_mode"] = mode
+                    return self.respond({})
+                if self.path in ("/redirect-stream-on", "/redirect-stream-off"):
+                    with lock:
+                        state["redirect_stream"] = self.path.endswith("-on")
+                    return self.respond({})
                 if self.path == "/music/api/v1/dlna/ticket":
                     if self.headers.get("Authorization") != "Bearer fixture-token":
                         return self.respond({}, status=401)

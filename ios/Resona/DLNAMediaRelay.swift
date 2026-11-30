@@ -2,8 +2,28 @@ import Darwin
 import Foundation
 import Network
 
+private final class DLNARelayRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let scheme = request.url?.scheme?.lowercased(), ["http", "https"].contains(scheme) else {
+            completionHandler(nil)
+            return
+        }
+        var redirected = request
+        redirected.setValue(nil, forHTTPHeaderField: "Authorization")
+        redirected.setValue(nil, forHTTPHeaderField: "Cookie")
+        completionHandler(redirected)
+    }
+}
+
 @MainActor
 final class DLNAMediaRelay {
+    private let http: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        return URLSession(configuration: configuration, delegate: DLNARelayRedirectDelegate(), delegateQueue: nil)
+    }()
     private var listener: NWListener?
     private var startup: CheckedContinuation<UInt16, Error>?
     private var port: UInt16?
@@ -15,7 +35,11 @@ final class DLNAMediaRelay {
     private var cover: URL?
     private var session: Session?
 
-    deinit { listener?.cancel(); connections.values.forEach { $0.cancel() } }
+    deinit {
+        listener?.cancel()
+        connections.values.forEach { $0.cancel() }
+        http.invalidateAndCancel()
+    }
 
     func prepare(track: Track, audio: URL?, cover: URL?, session: Session?, target: URL) async throws -> (URL, URL?) {
         guard audio != nil || session != nil else { throw APIError.message("请连接服务器，或先下载歌曲再投送至音箱") }
@@ -226,7 +250,8 @@ final class DLNAMediaRelay {
             request.setValue("Bearer \(session.token)", forHTTPHeaderField: "Authorization")
             if let range { request.setValue(range, forHTTPHeaderField: "Range") }
             do {
-                let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                let (bytes, response) = try await http.bytes(for: request)
+                defer { bytes.task.cancel() }
                 guard let response = response as? HTTPURLResponse, [200, 206, 416].contains(response.statusCode) else {
                     try await headers(502, to: connection); return
                 }

@@ -62,8 +62,6 @@ struct AudioOutputDeviceLabel: View {
 struct DLNAOutputSection: View {
     @EnvironmentObject private var player: PlayerModel
     @EnvironmentObject private var library: LibraryModel
-    @State private var address = ""
-    @State private var adding = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -95,16 +93,6 @@ struct DLNAOutputSection: View {
                     }.foregroundStyle(Theme.secondary)
                 }
             }
-            DisclosureGroup("手动添加音箱") {
-                VStack(alignment: .leading, spacing: 8) {
-                    TextField("http://音箱地址/description.xml", text: $address)
-                        .textFieldStyle(.roundedBorder).autocorrectionDisabled()
-                        .accessibilityLabel("DLNA 设备描述地址")
-                        .onSubmit { addDevice() }
-                    Button(adding ? "正在添加…" : "添加音箱") { addDevice() }
-                        .disabled(adding || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }.padding(.top, 8)
-            }.font(.subheadline).tint(Theme.accent)
             if let message = player.dlnaDiscoveryMessage {
                 Text(message).font(.caption).foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.updatesFrequently)
@@ -121,18 +109,7 @@ struct DLNAOutputSection: View {
             Text("本机与音箱需连接同一网络。投送以原速播放，音频格式需由音箱支持。本机中继播放时请保持 App 在前台。")
                 .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
         }
-        .task {
-            if player.dlnaDevices.isEmpty { await player.scanDLNADevices(session: library.session) }
-        }
-    }
-
-    private func addDevice() {
-        guard !adding else { return }
-        adding = true
-        Task {
-            await player.addDLNADevice(address)
-            adding = false
-        }
+        .task { await player.scanDLNADevices(session: library.session) }
     }
 }
 

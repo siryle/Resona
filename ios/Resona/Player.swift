@@ -1212,21 +1212,9 @@ extension PlayerModel {
         defer { dlnaScanning = false }
         let result = await dlnaClient.discover(session: session)
         dlnaDiscoveryMessage = result.message
-        var merged = Dictionary(dlnaDevices.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for device in result.devices { merged[device.id] = device }
-        dlnaDevices = merged.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    }
-
-    func addDLNADevice(_ address: String) async {
-        do {
-            let url = try DLNAClient.httpURL(address.trimmingCharacters(in: .whitespacesAndNewlines))
-            let device = try await dlnaClient.device(at: url)
-            dlnaDevices.removeAll { $0.id == device.id }
-            dlnaDevices.append(device)
-            dlnaDevices.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            dlnaError = nil
-            dlnaDiscoveryMessage = nil
-        } catch { dlnaError = error.localizedDescription }
+        var devices = result.devices
+        if let active = dlnaDevice, !devices.contains(where: { $0.id == active.id }) { devices.append(active) }
+        dlnaDevices = devices.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     func selectDLNADevice(_ device: DLNADevice?) {
@@ -1308,11 +1296,14 @@ extension PlayerModel {
         playbackRequested = autoplay
         enqueueDLNA { [self] in
             let urls: (URL, URL?)
-            if let session, let ticket = try? await dlnaClient.mediaTicket(track: track, session: session) {
+            if let session, let ticket = try? await dlnaClient.mediaTicket(track: track, session: session),
+               await dlnaClient.isDirectMediaURL(ticket.0) {
                 dlnaRelay.close()
                 urls = ticket
             } else {
+                guard dlnaGeneration == generation else { return }
                 urls = try await dlnaRelay.prepare(track: track, audio: local, cover: cover, session: session, target: device.transportURL)
+                guard dlnaGeneration == generation else { dlnaRelay.close(); return }
             }
             guard dlnaGeneration == generation else { return }
             let (mediaURL, coverURL) = urls

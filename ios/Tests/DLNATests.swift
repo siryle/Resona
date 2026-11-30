@@ -21,12 +21,28 @@ struct DLNATests {
         }.value
         check(discovery.locations == [base.appendingPathComponent("desc.xml")], "SSDP sends requests and receives unicast replies on the bound interface")
         check(discovery.failure == nil, "Loopback discovery must not silently fail")
+        let unicast = await Task.detached {
+            DLNAClient.discoverLocations(host: "127.0.0.1", port: ssdpPort, timeout: 1, interfaces: ["127.0.0.1"], unicast: true)
+        }.value
+        check(unicast.locations == discovery.locations && unicast.failure == nil,
+              "Unicast discovery receives standard SSDP replies without configuring multicast")
+        let targets = DLNAClient.unicastTargets(address: "10.10.10.2", netmask: "255.255.255.0")
+        check(targets.count == 253 && targets.contains("10.10.10.128") && targets.contains("10.10.10.194"), "Automatic unicast discovery includes speaker addresses")
+        check(!targets.contains("10.10.10.0") && !targets.contains("10.10.10.255") && !targets.contains("10.10.10.2"), "Never probe network, broadcast or the local address")
+        check(DLNAClient.unicastTargets(address: "192.168.1.10", netmask: "255.255.255.252") == ["192.168.1.9"], "Honor narrow subnet boundaries")
+        check(DLNAClient.unicastTargets(address: "10.10.10.2", netmask: "255.255.0.0") == targets, "Large LANs are capped at the current /24")
+        for (ip, mask) in [("8.8.8.8", "255.255.255.0"), ("127.0.0.1", "255.0.0.0"), ("10.0.0.1", "255.0.255.0"), ("10.0.0.1", "255.255.255.255")] {
+            check(DLNAClient.unicastTargets(address: ip, netmask: mask).isEmpty, "Reject non-LAN, invalid and host-only scan ranges")
+        }
         let unavailable = DLNAClient.discoverLocations(interfaces: [])
         check(unavailable.failure != nil, "Missing interfaces produce an actionable failure")
         let device = try await client.device(at: base.appendingPathComponent("desc.xml"))
         check(device.name == "Fixture & Speaker" && device.transportService.hasSuffix(":2"), "Namespaced XML and advertised service versions")
         check(DLNAClient.location(in: "HTTP/1.1 200 OK\r\nLOCATION: \(base)/desc.xml\r\n") == device.location, "SSDP response parsing")
         check(DLNAClient.location(in: "NOTIFY * HTTP/1.1\r\nLOCATION: \(base)/desc.xml\r\n") == nil, "Ignore non-response SSDP packets")
+        check(DLNAClient.location(in: "HTTP/1.0 200 OK\n Location : \(base)/desc.xml\n\n") == device.location, "SSDP accepts LF framing and case-insensitive trimmed headers")
+        check(DLNAClient.location(in: "HTTP/1.1 2000 Invalid\r\nLOCATION: \(base)/desc.xml\r\n") == nil, "SSDP status matching must be exact")
+        check(DLNAClient.location(in: "HTTP/1.1 200 OK\r\n\r\nLOCATION: \(base)/desc.xml\r\n") == nil, "Do not read device locations from an SSDP body")
         check(DLNAClient.time(3661.4) == "1:01:01" && DLNAClient.seconds("1:01:01.5") == 3661.5, "DLNA time round trip")
         check(DLNAClient.seconds("NOT_IMPLEMENTED") == 0, "Unsupported position values")
         for invalid in ["file:///tmp/a", "http://user@localhost/x", "http://localhost/x#fragment"] {
@@ -52,6 +68,12 @@ struct DLNATests {
         }
         let (ticket, _) = try await client.mediaTicket(track: track, session: session)
         check(ticket.absoluteString == base.absoluteString + "/music/api/v1/dlna/media/ticket/song%20%26%20live.mp3", "Server media tickets preserve subpaths and escaping")
+        check(await client.isDirectMediaURL(ticket), "Reachable direct audio tickets are safe to hand to a renderer")
+        for mode in ["redirect", "html", "denied", "empty"] {
+            try await post(base, "ticket-mode/" + mode)
+            check(!(await client.isDirectMediaURL(ticket)), "Do not hand redirected, non-audio, denied or empty media URLs to a renderer")
+        }
+        try await post(base, "ticket-mode/direct")
         let relay = DLNAMediaRelay()
         let (localURL, _) = try await relay.prepare(track: track, audio: media, cover: nil, session: nil, target: device.transportURL)
         let (partial, response) = try await get(localURL, range: "bytes=4-10")
@@ -69,6 +91,10 @@ struct DLNATests {
         check(stale.statusCode == 404, "Old media capabilities are revoked on track change")
         let (proxied, proxyResponse) = try await get(remoteURL, range: "bytes=4-10")
         check(proxied == partial && proxyResponse.statusCode == 206, "Authenticated remote relay preserves ranges")
+        try await post(base, "redirect-stream-on")
+        let (redirected, redirectedResponse) = try await get(remoteURL, range: "bytes=4-10")
+        check(redirected == partial && redirectedResponse.statusCode == 206, "Relay follows redirects, preserves ranges and strips account credentials")
+        try await post(base, "redirect-stream-off")
         let (artwork, _) = try await get(coverURL!)
         check(artwork == Data("test-cover".utf8), "Authenticated remote artwork relay")
         relay.close()
@@ -78,8 +104,11 @@ struct DLNATests {
         let engine = AVPlayer()
         let player = PlayerModel(downloads: store, cache: PlaybackCache(root: root.appendingPathComponent("cache")), player: engine)
         player.volume = 0
-        await player.addDLNADevice(device.location.absoluteString)
-        check(player.dlnaDevices.count == 1, "Manual renderer registration")
+        await player.scanDLNADevices(session: session)
+        check(player.dlnaDevices.contains(where: { $0.id == device.id }), "Player automatically discovers the renderer without manual input")
+        await player.scanDLNADevices(session: nil)
+        check(!player.dlnaDevices.contains(where: { $0.id == device.id }), "Refresh removes inactive devices that are no longer discovered")
+        await player.scanDLNADevices(session: session)
         player.selectDLNADevice(device)
         player.play(track, queue: [track], session: nil, startPosition: 10)
         try await wait { player.playing && !player.dlnaConnecting }
@@ -129,11 +158,19 @@ struct DLNATests {
         try await wait { player.playing && !player.dlnaConnecting }
         let ticketStats = try await self.stats(base)
         check((ticketStats["uri"] as? String)?.contains("/music/api/v1/dlna/media/ticket/") == true, "Online casting prefers server tickets over a foreground relay")
+        try await post(base, "ticket-mode/redirect")
+        player.play(track, queue: [track], session: session)
+        try await wait { player.playing && !player.dlnaConnecting }
+        let relayStats = try await self.stats(base)
+        let fallbackURL = URL(string: relayStats["uri"] as! String)!
+        check(!fallbackURL.path.contains("/music/api/v1/"), "Redirected media tickets automatically fall back to the local relay")
+        let (fallbackAudio, _) = try await get(fallbackURL, range: "bytes=4-10")
+        check(fallbackAudio == partial, "The renderer can fetch audio after a media-ticket redirect")
         player.play(track, queue: [track], session: session)
         player.stop()
         try await Task.sleep(nanoseconds: 1_500_000_000)
         check(!player.isCastingDLNA && !player.playing && player.current == nil && engine.rate == 0, "Stopping invalidates pending cast work")
-        print("PASS: Apple SSDP/XML/SOAP, local and authenticated media relay, capability tokens, ranges/HEAD, casting controls, queue repeat, paused/playing handoff and stale work cancellation")
+        print("PASS: Apple multicast/unicast SSDP, automatic renderer discovery, direct-media validation and redirect relay, credential isolation, ranges/HEAD, casting controls, queue repeat and playback handoff")
     }
 
     static func check(_ value: Bool, _ message: String) { if !value { fatalError(message) } }
