@@ -29,7 +29,11 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
 @main
 struct ResonaApp: App {
     @StateObject private var library = LibraryModel()
-    @StateObject private var player = PlayerModel()
+    @StateObject private var player: PlayerModel = {
+        let player = PlayerModel()
+        player.configureDirectAirPlay(RAOPOutputBackend())
+        return player
+    }()
     @AppStorage(AppearanceMode.storageKey) private var appearanceRaw = AppearanceMode.system.rawValue
     @Environment(\.scenePhase) private var scenePhase
 
@@ -54,6 +58,10 @@ struct ResonaApp: App {
                 } else {
                     player.savePlaybackState()
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+                player.disconnectDirectAirPlay()
+                player.savePlaybackState()
             }
             .onChange(of: library.session?.token) { _, _ in
                 player.connectionChanged(library.session)

@@ -263,7 +263,144 @@ struct AudioRouteTests: App {
               "Stopped playback must clear nowPlayingInfo")
         await route(.newDeviceAvailable)
         check(engine.currentItem == nil && !player.playing, "A route notification restarted stopped audio")
-        print("PASS: iOS music routing, earbud-switch playback recovery, device connection/configuration recovery, disconnect pause, user pause, interruptions, VoIP calls and stopped playback")
+        try await directAirPlayTests(store: store, track: track)
+        print("PASS: iOS music routing, device recovery, interruptions, VoIP calls and inline direct AirPlay playback")
+    }
+
+    @MainActor private final class TestAirPlayBackend: DirectAirPlayBackend {
+        var devices: [AudioOutputDevice] = []
+        var activeDeviceID: String?
+        var connectingDeviceID: String?
+        var hasAirPlay2Targets = true
+        var lastError: String?
+        var onStateChange: (() -> Void)?
+        var onDisconnect: ((String?) -> Void)?
+        var discoveryStarts = 0
+        var refreshes = 0
+        var flushes = 0
+        var lastVolume: Float?
+        var failConnect = false
+        var failCapture = false
+        var delayedFailureID: String?
+        private let port: UInt16
+        private let buffer = RAOPPCMBuffer()
+        private let tap = RAOPAudioTap()
+        private var session: RAOPSession?
+
+        init(port: UInt16) { self.port = port }
+        func startDiscovery() { discoveryStarts += 1 }
+        func refreshDiscovery() { refreshes += 1 }
+        func connect(deviceID: String, initialVolume: Float) async throws {
+            if deviceID == delayedFailureID {
+                try await Task.sleep(nanoseconds: 300_000_000)
+                throw RAOPError.connectionFailed("Delayed test failure")
+            }
+            if failConnect { throw RAOPError.connectionFailed("Test connection failure") }
+            let sender = try RAOPSession(host: "127.0.0.1", port: port, deviceName: "Test Speaker", codecs: [0], encryptionTypes: [0], buffer: buffer)
+            try await sender.connect(initialVolume: initialVolume)
+            session = sender
+            activeDeviceID = deviceID
+            onStateChange?()
+        }
+        func disconnect() {
+            session?.disconnect()
+            session = nil
+            activeDeviceID = nil
+            onStateChange?()
+        }
+        func setVolume(_ volume: Float) { lastVolume = volume; session?.setVolume(volume) }
+        func flush() { flushes += 1; session?.flush() }
+        func attachTap(to item: AVPlayerItem) async throws {
+            if failCapture { throw RAOPError.protocolError("Test capture failure") }
+            try await tap.attach(to: item, buffer: buffer)
+        }
+        func detachTap(from item: AVPlayerItem) { tap.detach(from: item) }
+    }
+
+    @MainActor private static func directAirPlayTests(store: OfflineStore, track: Track) async throws {
+        let crypto = try RAOPCrypto()
+        check(try crypto.encryptedAESKeyBase64().count == 342, "iOS RAOP must support RSA-2048 session key wrapping")
+        let encoder = RAOPAudioEncoder(supportedCodecs: [1])
+        let samples = [Int16](repeating: 1234, count: RAOPAudioEncoder.framesPerPacket * 2)
+        let encoded = encoder.encode(interleavedStereoInt16: samples)
+        check(encoder.codec == .alac && encoder.magicCookie?.count == 24 && !encoded.isEmpty && encoded.count < samples.count * 2,
+              "iOS RAOP must produce ALAC packets, not mislabeled raw PCM")
+        let portURL = Bundle.main.url(forResource: "raop-port", withExtension: "txt")!
+        let port = UInt16(try String(contentsOf: portURL, encoding: .utf8))!
+        let backend = TestAirPlayBackend(port: port)
+        let device = AudioOutputDevice(id: "raop:test-one", name: "Test AirPlay Speaker", kind: .airPlay, isDefault: false)
+        let second = AudioOutputDevice(id: "raop:test-two", name: "Second AirPlay Speaker", kind: .airPlay, isDefault: false)
+        backend.devices = [device, second]
+        let model = PlayerModel(downloads: store, cache: PlaybackCache(root: store.root.appendingPathComponent("airplay-cache")))
+        model.volume = 0
+        model.configureDirectAirPlay(backend)
+        check(backend.discoveryStarts == 0, "Opening the app must not start AirPlay browsing automatically")
+        model.refreshDirectAirPlayDevices()
+        check(backend.refreshes == 1 && model.directAirPlayOutputs == backend.devices, "Inline AirPlay rows must come from the configured discovery backend")
+        model.selectDirectAirPlay(device.id)
+        await waitFor { model.directAirPlayID == device.id }
+        check(model.airPlayActive && model.activeOutput.id == device.id, "Direct AirPlay must publish the selected output")
+        model.play(track, queue: [track], session: nil)
+        await waitFor { model.avPlayer.currentItem?.audioMix != nil && model.avPlayer.rate > 0 }
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        model.volume = 0.37
+        check(model.avPlayer.volume == 0 && backend.lastVolume == 0.37, "Direct volume controls must not unmute local playback")
+        model.pause()
+        await settle()
+        let pausedFlushes = backend.flushes
+        check(pausedFlushes > 0 && model.avPlayer.rate == 0, "Pausing direct AirPlay must flush remote audio")
+        await route(.oldDeviceUnavailable)
+        await route(.newDeviceAvailable)
+        check(model.avPlayer.rate == 0, "A route change must not restart user-paused direct AirPlay")
+        model.resume()
+        await waitFor { model.avPlayer.rate > 0 }
+        await interruption(.began)
+        check(backend.flushes > pausedFlushes && model.avPlayer.rate == 0, "An interruption must flush direct AirPlay without losing playback intent")
+        await interruption(.ended, options: [.shouldResume])
+        await waitFor { model.avPlayer.rate > 0 }
+        model.seek(2)
+        await settle()
+        model.handleCallStateChanged(active: true)
+        check(model.avPlayer.rate == 0, "A VoIP call must pause the direct AirPlay decoder")
+        model.pause()
+        model.handleCallStateChanged(active: false)
+        check(model.avPlayer.rate == 0, "Hangup must preserve a user pause on direct AirPlay")
+        model.volume = 0
+        model.disconnectDirectAirPlay()
+        check(model.directAirPlayID == nil && model.avPlayer.currentItem?.audioMix == nil, "Disconnecting must detach the capture tap")
+        backend.failConnect = true
+        model.selectDirectAirPlay(device.id)
+        await waitFor { model.directAirPlayConnectingID == nil }
+        check(model.directAirPlayID == nil && model.directAirPlayError != nil, "Failed direct connections must not report a selected device")
+        backend.failConnect = false
+        backend.failCapture = true
+        model.selectDirectAirPlay(device.id)
+        await waitFor { model.directAirPlayError?.contains("Test capture failure") == true && model.directAirPlayID == nil }
+        check(model.avPlayer.rate == 0, "Capture failure must not fall through to audible local playback")
+        backend.failCapture = false
+        backend.delayedFailureID = device.id
+        model.selectDirectAirPlay(device.id)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        model.selectDirectAirPlay(second.id)
+        await waitFor { model.directAirPlayID == second.id }
+        try await Task.sleep(nanoseconds: 400_000_000)
+        check(model.directAirPlayError == nil && model.avPlayer.volume == 0, "A superseded connection failure must not overwrite or unmute the new route")
+        backend.delayedFailureID = nil
+        backend.failConnect = true
+        model.selectDirectAirPlay(device.id)
+        await waitFor { model.directAirPlayConnectingID == nil }
+        check(model.directAirPlayID == nil && model.directAirPlayError != nil && model.avPlayer.rate == 0,
+              "A failed speaker switch must clear the previous selection and keep local playback paused")
+        model.disconnectDirectAirPlay()
+        model.stop()
+    }
+
+    @MainActor private static func waitFor(_ condition: () -> Bool) async {
+        for _ in 0..<50 {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        check(condition(), "Timed out waiting for direct AirPlay playback")
     }
 
     static func check(_ condition: Bool, _ message: String) {

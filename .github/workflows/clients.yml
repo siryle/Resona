@@ -173,6 +173,7 @@ jobs:
           python3 scripts/test-dlna.py
           python3 scripts/test-audio-routes.py
           python3 scripts/test-lyrics.py
+          python3 scripts/test-macos.py --audio-only
           python3 scripts/test-macos.py
       - name: Build Unsigned iOS IPA and Universal macOS DMG
         run: |

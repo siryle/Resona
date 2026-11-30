@@ -791,9 +791,10 @@ final class RAOPAudioTap {
     }
 
     @MainActor
-    func attach(to item: AVPlayerItem, buffer: RAOPPCMBuffer) async {
-        guard let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
-              let track = tracks.first else { return }
+    func attach(to item: AVPlayerItem, buffer: RAOPPCMBuffer) async throws {
+        let tracks = try await item.asset.loadTracks(withMediaType: .audio)
+        try Task.checkCancellation()
+        guard let track = tracks.first else { throw RAOPError.protocolError("未找到可采集的音频轨道") }
         let context = Context(buffer: buffer)
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
@@ -831,7 +832,7 @@ final class RAOPAudioTap {
                 flags: kMTAudioProcessingTapCreationFlag_PostEffects
             )
         }
-        guard status == noErr, let tap else { return }
+        guard status == noErr, let tap else { throw RAOPError.protocolError("无法建立音频采集：\(status)") }
         let params = AVMutableAudioMixInputParameters(track: track)
         params.audioTapProcessor = tap
         let mix = AVMutableAudioMix()
@@ -1526,7 +1527,7 @@ final class RAOPSession: @unchecked Sendable {
 }
 
 @MainActor
-final class MacRAOPOutputBackend: MacDirectAirPlayBackend {
+final class RAOPOutputBackend: DirectAirPlayBackend {
     var onStateChange: (() -> Void)?
     var onDisconnect: ((String?) -> Void)?
 
@@ -1544,8 +1545,8 @@ final class MacRAOPOutputBackend: MacDirectAirPlayBackend {
     init() {
         discovery.onChange = { [weak self] in
             guard let self else { return }
-            self.devices = self.discovery.devices.map(\.asAudioOutputDevice)
-            self.hasAirPlay2Targets = self.discovery.hasAirPlay2Targets
+            self.devices = self.discovery.devices.filter { !$0.requiresPassword }.map(\.asAudioOutputDevice)
+            self.hasAirPlay2Targets = self.discovery.hasAirPlay2Targets || self.discovery.devices.contains { $0.requiresPassword }
             self.onStateChange?()
         }
     }
@@ -1582,9 +1583,9 @@ final class MacRAOPOutputBackend: MacDirectAirPlayBackend {
                 encryptionTypes: info.encryptionTypes,
                 buffer: buffer
             )
-            newSession.onDisconnect = { [weak self] reason in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
+            newSession.onDisconnect = { [weak self, weak newSession] reason in
+                Task { @MainActor [weak self, weak newSession] in
+                    guard let self, let newSession else { return }
                     if self.session === newSession {
                         self.session = nil
                         self.activeDeviceID = nil
@@ -1633,8 +1634,8 @@ final class MacRAOPOutputBackend: MacDirectAirPlayBackend {
         session?.flush()
     }
 
-    func attachTap(to item: AVPlayerItem) async {
-        await tap.attach(to: item, buffer: buffer)
+    func attachTap(to item: AVPlayerItem) async throws {
+        try await tap.attach(to: item, buffer: buffer)
     }
 
     func detachTap(from item: AVPlayerItem) {

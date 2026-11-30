@@ -4,6 +4,24 @@ import Foundation
 
 @main
 struct DLNATests {
+    @MainActor private final class InlineAirPlayBackend: DirectAirPlayBackend {
+        let devices = [AudioOutputDevice(id: "airplay:test", name: "Test AirPlay", kind: .airPlay, isDefault: false)]
+        var activeDeviceID: String?
+        var connectingDeviceID: String?
+        var hasAirPlay2Targets = false
+        var lastError: String?
+        var onStateChange: (() -> Void)?
+        var onDisconnect: ((String?) -> Void)?
+        func startDiscovery() {}
+        func refreshDiscovery() {}
+        func connect(deviceID: String, initialVolume: Float) async throws { activeDeviceID = deviceID }
+        func disconnect() { activeDeviceID = nil }
+        func setVolume(_ volume: Float) {}
+        func flush() {}
+        func attachTap(to item: AVPlayerItem) async {}
+        func detachTap(from item: AVPlayerItem) {}
+    }
+
     @MainActor static func main() async throws {
         let media = URL(fileURLWithPath: CommandLine.arguments[1])
         let base = URL(string: CommandLine.arguments[2])!
@@ -166,6 +184,15 @@ struct DLNATests {
         check(!fallbackURL.path.contains("/music/api/v1/"), "Redirected media tickets automatically fall back to the local relay")
         let (fallbackAudio, _) = try await get(fallbackURL, range: "bytes=4-10")
         check(fallbackAudio == partial, "The renderer can fetch audio after a media-ticket redirect")
+        let direct = InlineAirPlayBackend()
+        player.configureDirectAirPlay(direct)
+        player.selectDirectAirPlay(direct.devices[0].id)
+        try await wait { player.directAirPlayID == direct.devices[0].id && !player.isCastingDLNA && engine.currentItem != nil }
+        check(engine.volume == 0, "Switching DLNA to direct AirPlay must not unmute the local decoder")
+        player.selectDLNADevice(device)
+        try await wait { player.isCastingDLNA && player.playing && !player.dlnaConnecting }
+        check(player.directAirPlayID == nil && direct.activeDeviceID == nil && engine.rate == 0,
+              "Switching direct AirPlay back to DLNA must disconnect the sender and stop local decoding")
         player.play(track, queue: [track], session: session)
         player.stop()
         try await Task.sleep(nanoseconds: 1_500_000_000)

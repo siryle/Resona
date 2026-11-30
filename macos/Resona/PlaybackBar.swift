@@ -83,37 +83,12 @@ struct MacAirPlayPopover: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                VStack(alignment: .leading, spacing: 12) {
-                    AudioOutputSectionHeader(title: "AirPlay") { player.refreshDirectAirPlayDevices() }
-                    if player.directAirPlayOutputs.isEmpty {
-                        Text("未发现局域网 AirPlay 音箱")
-                            .font(.subheadline).foregroundStyle(Theme.muted).padding(.vertical, 6)
-                    }
-                    ForEach(player.directAirPlayOutputs) { device in
-                        let selected = player.directAirPlayID == device.id
-                        let connecting = player.directAirPlayConnectingID == device.id
-                        Button {
-                            if selected { player.disconnectDirectAirPlay() }
-                            else { player.selectDirectAirPlay(device.id) }
-                        } label: {
-                            AudioOutputDeviceLabel(name: device.name, symbol: "airplayaudio",
-                                                   detail: connecting ? "正在连接…" : selected ? "已连接 · 点击断开" : "点击投送",
-                                                   selected: selected, connecting: connecting)
-                        }.buttonStyle(.plain)
-                    }
-                    if player.directAirPlayID != nil {
-                        Button("断开连接，切回本机播放") { player.disconnectDirectAirPlay() }
-                            .buttonStyle(.plain).font(.subheadline).foregroundStyle(Theme.accent).frame(minHeight: 32)
-                    }
-                    HStack {
-                        Text("系统 AirPlay 设备列表").font(.subheadline)
-                        Spacer()
-                        MacAirPlayPicker(player: player).frame(width: 32, height: 32)
-                    }.foregroundStyle(Theme.secondary)
-                    if let error = player.directAirPlayError {
-                        Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                DirectAirPlayOutputSection()
+                HStack {
+                    Text("系统 AirPlay 设备列表").font(.subheadline)
+                    Spacer()
+                    MacAirPlayPicker(player: player).frame(width: 32, height: 32)
+                }.foregroundStyle(Theme.secondary)
                 Divider()
                 DLNAOutputSection()
             }.padding(20)
@@ -121,9 +96,6 @@ struct MacAirPlayPopover: View {
         .frame(width: 340, height: 480)
         .foregroundStyle(Theme.ink)
         .background(Theme.surface)
-        .onAppear {
-            player.refreshDirectAirPlayDevices()
-        }
     }
 }
 

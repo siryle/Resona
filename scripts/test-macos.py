@@ -11,12 +11,13 @@ from version import ROOT
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--capture", action="store_true")
+    parser.add_argument("--audio-only", action="store_true")
     args = parser.parse_args()
     build = ROOT / ".build/macos-tests"
     build.mkdir(parents=True, exist_ok=True)
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
                     "-t", "12", "-c:a", "libmp3lame", str(build / "song.mp3")], check=True)
-    sources = [ROOT / "ios/Resona" / name for name in ("API.swift", "Player.swift", "Lyrics.swift", "Offline.swift", "TrackSelection.swift", "DLNA.swift", "DLNAMediaRelay.swift", "DLNAOutputPicker.swift", "PlaybackRecord.swift")]
+    sources = [ROOT / "ios/Resona" / name for name in ("API.swift", "Player.swift", "Lyrics.swift", "Offline.swift", "TrackSelection.swift", "DLNA.swift", "DLNAMediaRelay.swift", "DLNAOutputPicker.swift", "PlaybackRecord.swift", "RAOPOutput.swift")]
     sources += sorted(path for path in (ROOT / "macos/Resona").glob("*.swift") if path.name != "ResonaApp.swift")
     executable = build / "desktop-tests"
     subprocess.run(["swiftc", "-swift-version", "5", *map(str, sources), str(ROOT / "macos/Tests/DesktopTests.swift"),
@@ -59,7 +60,8 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         subprocess.run([str(executable), str(build), f"http://127.0.0.1:{server.server_port}",
-                        *(["--capture"] if args.capture else [])], check=True, timeout=60)
+                        *(["--capture"] if args.capture else []),
+                        *(["--audio-only"] if args.audio_only else [])], check=True, timeout=60)
     finally:
         server.shutdown()
         server.server_close()

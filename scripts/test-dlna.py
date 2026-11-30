@@ -181,7 +181,7 @@ def main():
         thread = threading.Thread(target=respond_ssdp, daemon=True)
         thread.start()
         try:
-            names = ("API.swift", "Player.swift", "Lyrics.swift", "Offline.swift", "TrackSelection.swift", "DLNA.swift", "DLNAMediaRelay.swift")
+            names = ("API.swift", "Player.swift", "Lyrics.swift", "Offline.swift", "TrackSelection.swift", "DLNA.swift", "DLNAMediaRelay.swift", "RAOPOutput.swift")
             executable = folder / "dlna-tests"
             subprocess.run(["swiftc", "-swift-version", "5", *[str(ROOT / "ios/Resona" / name) for name in names],
                             str(ROOT / "ios/Tests/DLNATests.swift"), "-o", str(executable)], check=True)

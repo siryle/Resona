@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from version import ROOT
+from raop_fixture import RAOPFixture
 
 BOOT_TIMEOUT = 240
 INSTALL_TIMEOUT = 240
@@ -76,28 +77,32 @@ def main():
             "UIDeviceFamily": [1],
             "UIBackgroundModes": ["audio"],
             "NSLocalNetworkUsageDescription": "Test local speaker discovery.",
-            "NSBonjourServices": ["_http._tcp"],
+            "NSBonjourServices": ["_http._tcp", "_raop._tcp", "_airplay._tcp"],
             "UILaunchScreen": {},
             "UIApplicationSceneManifest": {"UIApplicationSupportsMultipleScenes": False},
         }))
         audio = app / "song.mp3"
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
-                        "-t", "60", "-c:a", "libmp3lame", str(audio)], check=True)
-        sources = [ROOT / "ios/Resona" / name for name in ("API.swift", "Lyrics.swift", "Offline.swift", "Player.swift", "DLNA.swift", "DLNAMediaRelay.swift", "DLNAOutputPicker.swift")]
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+                        "-t", "60", "-ac", "2", "-c:a", "libmp3lame", str(audio)], check=True)
+        sources = [ROOT / "ios/Resona" / name for name in ("API.swift", "Lyrics.swift", "Offline.swift", "Player.swift", "DLNA.swift", "DLNAMediaRelay.swift", "DLNAOutputPicker.swift", "RAOPOutput.swift")]
         executable = app / "ResonaAudioRouteTests"
         subprocess.run(["xcrun", "--sdk", "iphonesimulator", "swiftc", "-swift-version", "5", "-sdk", sdk,
                         "-target", f"{platform.machine()}-apple-ios17.0-simulator", *map(str, sources),
                         str(ROOT / "ios/Tests/AudioRouteTests.swift"), "-o", str(executable)], check=True)
-        subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
+        receiver = RAOPFixture()
+        (app / "raop-port.txt").write_text(str(receiver.port))
         boot = simulator["state"] != "Booted"
         try:
+            subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
             if boot:
                 subprocess.run(["xcrun", "simctl", "boot", simulator["udid"]], check=True)
             subprocess.run(["xcrun", "simctl", "bootstatus", simulator["udid"], "-b"], check=True, timeout=BOOT_TIMEOUT)
             # Audio services need the UIKit application lifecycle on hosted simulators.
             subprocess.run(["xcrun", "simctl", "install", simulator["udid"], str(app)], check=True, timeout=INSTALL_TIMEOUT)
             launch_and_verify(simulator["udid"], bundle)
+            receiver.verify()
         finally:
+            receiver.close()
             subprocess.run(["xcrun", "simctl", "uninstall", simulator["udid"], bundle], capture_output=True)
             if boot:
                 subprocess.run(["xcrun", "simctl", "shutdown", simulator["udid"]], check=True)

@@ -270,6 +270,12 @@ struct DesktopTests {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
         NSApp.finishLaunching()
+        if CommandLine.arguments.contains("--audio-only") {
+            audioOutputTests()
+            try raopTests()
+            print("PASS: macOS audio outputs, RAOP discovery, crypto, ALAC, RTP, retransmission and direct playback state")
+            return
+        }
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
         let domain = "app.resona.desktop-tests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: domain)!
@@ -839,7 +845,7 @@ struct DesktopTests {
         print("macOS selection, filters, batch actions, lyrics, preferences, panel lifecycle and resident playback tests passed")
     }
 
-    private final class MockDirectAirPlayBackend: MacDirectAirPlayBackend {
+    private final class MockDirectAirPlayBackend: DirectAirPlayBackend {
         var devices: [AudioOutputDevice] = []
         var activeDeviceID: String?
         var connectingDeviceID: String?

@@ -74,9 +74,10 @@ private final class CoreAudioListeners {
         }
     }
 }
+#endif
 
 @MainActor
-protocol MacDirectAirPlayBackend: AnyObject {
+protocol DirectAirPlayBackend: AnyObject {
     var devices: [AudioOutputDevice] { get }
     var activeDeviceID: String? { get }
     var connectingDeviceID: String? { get }
@@ -90,10 +91,9 @@ protocol MacDirectAirPlayBackend: AnyObject {
     func disconnect()
     func setVolume(_ volume: Float)
     func flush()
-    func attachTap(to item: AVPlayerItem) async
+    func attachTap(to item: AVPlayerItem) async throws
     func detachTap(from item: AVPlayerItem)
 }
-#endif
 
 enum PlaybackMode: String, Codable, CaseIterable {
     case sequential, repeatAll, repeatOne, shuffle
@@ -169,16 +169,12 @@ final class PlayerModel: NSObject, ObservableObject {
                     self.enqueueDLNA { [self] in try await self.dlnaClient.volume(device, value: self.volume) }
                 }
             }
-            #if os(macOS)
-            if directAirPlayID != nil {
+            if directAirPlayID != nil || directAirPlayConnectingID != nil {
                 player.volume = 0
                 directAirPlay?.setVolume(volume)
             } else {
                 player.volume = volume
             }
-            #else
-            player.volume = volume
-            #endif
             savePlaybackState()
         }
     }
@@ -220,13 +216,11 @@ final class PlayerModel: NSObject, ObservableObject {
     @Published private(set) var availableOutputs: [AudioOutputDevice] = []
     @Published private(set) var selectedOutputUID: String?
     @Published private(set) var airPlayActive = false
-    #if os(macOS)
     @Published private(set) var directAirPlayOutputs: [AudioOutputDevice] = []
     @Published private(set) var directAirPlayID: String?
     @Published private(set) var directAirPlayConnectingID: String?
     @Published private(set) var directAirPlayError: String?
     @Published private(set) var hasAirPlay2Targets = false
-    #endif
     var avPlayer: AVPlayer { player }
 
     private let player: AVPlayer
@@ -262,9 +256,9 @@ final class PlayerModel: NSObject, ObservableObject {
     private var externalPlaybackObserver: NSKeyValueObservation?
     #if os(macOS)
     private let audioListeners = CoreAudioListeners()
-    private var directAirPlay: (any MacDirectAirPlayBackend)?
-    private var tapAttachTask: Task<Void, Never>?
     #endif
+    private var directAirPlay: (any DirectAirPlayBackend)?
+    private var tapAttachTask: Task<Void, Never>?
     private var playbackRequested = false
     private var reachedEnd = false
     private var pendingSeekTarget: Double?
@@ -344,6 +338,7 @@ final class PlayerModel: NSObject, ObservableObject {
                     self.interrupted = true
                     // Preserve user intent even when AVPlayer has already reported the system pause.
                     self.player.pause()
+                    self.directAirPlay?.flush()
                     self.playing = false
                     self.updateNowPlaying()
                 } else if type == AVAudioSession.InterruptionType.ended.rawValue {
@@ -365,7 +360,9 @@ final class PlayerModel: NSObject, ObservableObject {
                 guard !self.isCastingDLNA else { return }
                 switch reason {
                 case .oldDeviceUnavailable:
-                    self.pause()
+                    if self.directAirPlayID != nil {
+                        if self.playbackRequested { self.resume(automatically: true) }
+                    } else { self.pause() }
                 case .newDeviceAvailable, .routeConfigurationChange:
                     // Recover a system pause during routing without waiting for the UI to become active.
                     if self.playbackRequested { self.resume(automatically: true) }
@@ -594,13 +591,11 @@ final class PlayerModel: NSObject, ObservableObject {
             Task { @MainActor [weak self] in self?.next(automatic: true) }
         }
         player.replaceCurrentItem(with: item)
-        #if os(macOS)
         if directAirPlayID != nil {
             player.volume = 0
             directAirPlay?.flush()
             scheduleDirectAirPlayTap(for: item)
         }
-        #endif
         if position > 0 {
             let generation = seekGeneration
             pendingSeekTarget = position
@@ -669,11 +664,9 @@ final class PlayerModel: NSObject, ObservableObject {
             }
         }
         player.pause()
-        #if os(macOS)
         if directAirPlayID != nil {
             directAirPlay?.flush()
         }
-        #endif
         playing = false
         updateNowPlaying()
         savePlaybackState()
@@ -709,11 +702,9 @@ final class PlayerModel: NSObject, ObservableObject {
         } else {
             pendingSeekTarget = nil
         }
-        #if os(macOS)
         if directAirPlayID != nil {
             directAirPlay?.flush()
         }
-        #endif
         updateNowPlaying()
         savePlaybackState()
     }
@@ -788,11 +779,9 @@ final class PlayerModel: NSObject, ObservableObject {
         pause()
         seekGeneration &+= 1
         pendingSeekTarget = nil
-        #if os(macOS)
         if directAirPlayID != nil {
             directAirPlay?.flush()
         }
-        #endif
         player.replaceCurrentItem(with: nil)
         current = nil
         session = nil
@@ -879,6 +868,7 @@ final class PlayerModel: NSObject, ObservableObject {
         if active {
             // Some VoIP calls change call state without a matching audio interruption.
             player.pause()
+            directAirPlay?.flush()
             playing = false
             updateNowPlaying()
         } else if playbackRequested {
@@ -887,6 +877,7 @@ final class PlayerModel: NSObject, ObservableObject {
     }
 
     func prepareForAudioRouteSelection() {
+        if directAirPlayID != nil || directAirPlayConnectingID != nil { disconnectDirectAirPlay() }
         if isCastingDLNA { selectDLNADevice(nil) }
         guard !interrupted, !callActive else {
             refreshAudioOutputs()
@@ -948,6 +939,11 @@ final class PlayerModel: NSObject, ObservableObject {
             activeOutput = AudioOutputDevice(id: "system", name: "本机扬声器", kind: .speaker, isDefault: true)
         }
         airPlayActive = player.isExternalPlaybackActive || activeOutput.kind == .airPlay
+        if let id = directAirPlayID {
+            activeOutput = directAirPlayOutputs.first(where: { $0.id == id })
+                ?? AudioOutputDevice(id: id, name: activeOutput.name, kind: .airPlay, isDefault: false)
+            airPlayActive = true
+        }
     }
     #else
     static func classifyTransport(_ transport: UInt32) -> AudioOutputKind {
@@ -1018,7 +1014,9 @@ final class PlayerModel: NSObject, ObservableObject {
         handleAudioOutputChange(devices: availableOutputs)
     }
 
-    func configureDirectAirPlay(_ backend: any MacDirectAirPlayBackend) {
+    #endif
+
+    func configureDirectAirPlay(_ backend: any DirectAirPlayBackend) {
         directAirPlay = backend
         backend.onStateChange = { [weak self] in
             self?.syncDirectAirPlayState()
@@ -1030,7 +1028,9 @@ final class PlayerModel: NSObject, ObservableObject {
             }
             self.disconnectDirectAirPlay(errorMessage: reason ?? "AirPlay 连接已断开")
         }
+        #if os(macOS)
         backend.startDiscovery()
+        #endif
         syncDirectAirPlayState()
     }
 
@@ -1045,16 +1045,21 @@ final class PlayerModel: NSObject, ObservableObject {
             return
         }
         guard let backend = directAirPlay else { return }
+        directAirPlayID = nil
+        tapAttachTask?.cancel()
         selectedOutputUID = nil
+        #if os(macOS)
         player.audioOutputDeviceUniqueID = nil
+        #endif
         directAirPlayError = nil
         directAirPlayConnectingID = deviceID
+        player.volume = 0
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 try await backend.connect(deviceID: deviceID, initialVolume: self.volume)
                 guard self.directAirPlayConnectingID == deviceID else {
-                    if self.directAirPlayID == nil {
+                    if self.directAirPlayID == nil && self.directAirPlayConnectingID == nil {
                         backend.disconnect()
                     }
                     return
@@ -1068,14 +1073,9 @@ final class PlayerModel: NSObject, ObservableObject {
                     self.scheduleDirectAirPlayTap(for: item)
                 }
             } catch {
-                if self.directAirPlayConnectingID == deviceID {
-                    self.directAirPlayConnectingID = nil
-                }
-                if self.directAirPlayID == nil {
-                    self.player.volume = self.volume
-                }
-                self.directAirPlayError = error.localizedDescription
-                self.refreshAudioOutputs()
+                guard self.directAirPlayConnectingID == deviceID else { return }
+                self.pause()
+                self.disconnectDirectAirPlay(errorMessage: error.localizedDescription)
             }
         }
     }
@@ -1099,7 +1099,12 @@ final class PlayerModel: NSObject, ObservableObject {
         tapAttachTask = Task { @MainActor [weak self] in
             guard let self, let backend = self.directAirPlay,
                   self.directAirPlayID != nil, self.player.currentItem === item else { return }
-            await backend.attachTap(to: item)
+            do { try await backend.attachTap(to: item) }
+            catch {
+                guard !Task.isCancelled, self.player.currentItem === item, self.directAirPlayID != nil else { return }
+                self.pause()
+                self.disconnectDirectAirPlay(errorMessage: "无法投送当前音频：\(error.localizedDescription)")
+            }
         }
     }
 
@@ -1107,9 +1112,10 @@ final class PlayerModel: NSObject, ObservableObject {
         guard let backend = directAirPlay else { return }
         directAirPlayOutputs = backend.devices
         hasAirPlay2Targets = backend.hasAirPlay2Targets
-        handleAudioOutputChange(devices: availableOutputs)
+        refreshAudioOutputs()
     }
 
+    #if os(macOS)
     func openBluetoothSettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings") {
             NSWorkspace.shared.open(url)
@@ -1231,9 +1237,7 @@ extension PlayerModel {
         dlnaConnecting = false
         player.pause()
         playing = false
-        #if os(macOS)
         if directAirPlayID != nil || directAirPlayConnectingID != nil { disconnectDirectAirPlay() }
-        #endif
         dlnaDevice = device
         if let endObserver { NotificationCenter.default.removeObserver(endObserver); self.endObserver = nil }
         statusObserver = nil

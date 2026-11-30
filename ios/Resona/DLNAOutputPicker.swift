@@ -59,6 +59,48 @@ struct AudioOutputDeviceLabel: View {
     }
 }
 
+struct DirectAirPlayOutputSection: View {
+    @EnvironmentObject private var player: PlayerModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            AudioOutputSectionHeader(title: "AirPlay 音箱") { player.refreshDirectAirPlayDevices() }
+            ForEach(player.directAirPlayOutputs) { device in
+                let selected = player.directAirPlayID == device.id
+                let connecting = player.directAirPlayConnectingID == device.id
+                Button {
+                    if selected { player.disconnectDirectAirPlay() }
+                    else { player.selectDirectAirPlay(device.id) }
+                } label: {
+                    AudioOutputDeviceLabel(name: device.name, symbol: "airplayaudio",
+                                           detail: connecting ? "正在连接…" : selected ? "已连接 · 点击断开" : "点击投送",
+                                           selected: selected, connecting: connecting)
+                }.buttonStyle(.plain)
+                    .accessibilityValue(selected ? "已选择" : connecting ? "正在连接" : "")
+            }
+            if player.directAirPlayOutputs.isEmpty {
+                Text("未发现可直连的 AirPlay 音箱")
+                    .font(.subheadline).foregroundStyle(Theme.muted).padding(.vertical, 6)
+            }
+            if player.directAirPlayID != nil {
+                Button("断开连接，切回本机播放") { player.disconnectDirectAirPlay() }
+                    .buttonStyle(.plain).font(.subheadline).foregroundStyle(Theme.accent).frame(minHeight: 32)
+                HStack {
+                    Image(systemName: "speaker.wave.2")
+                    Slider(value: $player.volume, in: 0...1).accessibilityLabel("AirPlay 音箱音量")
+                }.foregroundStyle(Theme.secondary)
+            }
+            if let error = player.directAirPlayError {
+                Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.updatesFrequently)
+            }
+            Text("支持直连的音箱可在此点选；AirPlay 2 或需要配对的设备请使用系统列表。")
+                .font(.caption).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+        }
+        .task { player.refreshDirectAirPlayDevices() }
+    }
+}
+
 struct DLNAOutputSection: View {
     @EnvironmentObject private var player: PlayerModel
     @EnvironmentObject private var library: LibraryModel
@@ -172,33 +214,41 @@ struct AudioOutputPicker: View {
     var body: some View {
         Button { presenting = true } label: {
             Image(systemName: player.isCastingDLNA ? "hifispeaker.fill" : "airplayaudio")
-                .foregroundStyle(player.isCastingDLNA ? Theme.accent : Theme.secondary)
+                .foregroundStyle(player.isCastingDLNA || player.airPlayActive || player.directAirPlayConnectingID != nil ? Theme.accent : Theme.secondary)
                 .frame(width: 44, height: 44)
         }
         .accessibilityLabel("播放至音箱")
         .accessibilityValue(player.outputName)
-        .sheet(isPresented: $presenting) {
-            NavigationStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("AirPlay 与蓝牙").font(.headline)
-                            AudioOutputDeviceLabel(name: player.activeOutput.name,
-                                                   symbol: "airplayaudio", detail: "打开系统设备列表",
-                                                   opensSystemPicker: true)
-                                .accessibilityHidden(true)
-                                .overlay { AirPlayRoutePicker(player: player, fullWidth: true) }
-                                .accessibilityElement(children: .contain)
-                        }
-                        Divider()
-                        DLNAOutputSection()
-                    }.padding(20)
-                }
-                .foregroundStyle(Theme.ink).background(Theme.paper).tint(Theme.accent)
-                .navigationTitle("播放至音箱")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { presenting = false } } }
+        .sheet(isPresented: $presenting) { AudioOutputPanel() }
+    }
+}
+
+struct AudioOutputPanel: View {
+    @EnvironmentObject private var player: PlayerModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    DirectAirPlayOutputSection()
+                    DisclosureGroup("更多设备（AirPlay 2 与蓝牙）") {
+                        AudioOutputDeviceLabel(name: player.activeOutput.name,
+                                               symbol: "airplayaudio", detail: "打开系统设备列表",
+                                               opensSystemPicker: true)
+                            .accessibilityHidden(true)
+                            .overlay { AirPlayRoutePicker(player: player, fullWidth: true) }
+                            .accessibilityElement(children: .contain)
+                            .padding(.top, 8)
+                    }.font(.subheadline).tint(Theme.accent)
+                    Divider()
+                    DLNAOutputSection()
+                }.padding(20)
             }
+            .foregroundStyle(Theme.ink).background(Theme.paper).tint(Theme.accent)
+            .navigationTitle("播放至音箱")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
         }
     }
 }

@@ -19,7 +19,7 @@ struct ResonaDesktopApp: App {
     init() {
         let library = LibraryModel()
         let player = PlayerModel()
-        player.configureDirectAirPlay(MacRAOPOutputBackend())
+        player.configureDirectAirPlay(RAOPOutputBackend())
         _library = StateObject(wrappedValue: library)
         _player = StateObject(wrappedValue: player)
         let desktop = DesktopIntegration(player: player, library: library)
