@@ -122,9 +122,32 @@ struct AudioRouteTests: App {
         player.resume()
         await settle()
         await interruption(.began)
+        await route(.oldDeviceUnavailable)
+        await route(.newDeviceAvailable)
+        await route(.routeConfigurationChange)
+        check(engine.rate == 0, "An earbud switch restarted audio before a play command")
+        // iOS does not guarantee an interruption-ended notification after a route transition.
+        player.toggle()
+        await settle()
+        check(engine.rate > 0 && player.playing, "Switching earbuds left the play button blocked by a stale interruption")
+        await interruption(.ended)
+        engine.pause()
+        await route(.routeConfigurationChange)
+        check(engine.rate > 0, "A late interruption-ended notification discarded manual playback intent")
+
         player.resume()
         await settle()
-        check(engine.rate == 0 && !player.playing, "A play command restarted audio during an interruption")
+        await interruption(.began)
+        player.resume(automatically: true)
+        await settle()
+        check(engine.rate == 0 && !player.playing, "Automatic playback restarted audio during an interruption")
+        let interruptedItem = engine.currentItem
+        player.mode = .repeatOne
+        player.next(automatic: true)
+        player.mode = .sequential
+        await settle()
+        check(engine.currentItem === interruptedItem && engine.rate == 0,
+              "Automatic track advancement bypassed an interruption")
         player.setPlaybackRate(1.2)
         await route(.newDeviceAvailable)
         await route(.routeConfigurationChange)
@@ -214,7 +237,7 @@ struct AudioRouteTests: App {
               "Stopped playback must clear nowPlayingInfo")
         await route(.newDeviceAvailable)
         check(engine.currentItem == nil && !player.playing, "A route notification restarted stopped audio")
-        print("PASS: iOS music routing, device connection/configuration recovery, disconnect pause, user pause, interruptions, VoIP calls and stopped playback")
+        print("PASS: iOS music routing, earbud-switch playback recovery, device connection/configuration recovery, disconnect pause, user pause, interruptions, VoIP calls and stopped playback")
     }
 
     static func check(_ condition: Bool, _ message: String) {

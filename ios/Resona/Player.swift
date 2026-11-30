@@ -319,11 +319,12 @@ final class PlayerModel: NSObject, ObservableObject {
                     self.playing = false
                     self.updateNowPlaying()
                 } else if type == AVAudioSession.InterruptionType.ended.rawValue {
+                    guard self.interrupted else { return }
                     self.interrupted = false
                     let shouldResume = self.playbackRequested &&
                         AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
                     self.playbackRequested = shouldResume
-                    if shouldResume { self.resume() }
+                    if shouldResume { self.resume(automatically: true) }
                 }
             }
         }
@@ -338,7 +339,7 @@ final class PlayerModel: NSObject, ObservableObject {
                     self.pause()
                 case .newDeviceAvailable, .routeConfigurationChange:
                     // Recover a system pause during routing without waiting for the UI to become active.
-                    if self.playbackRequested && !self.interrupted { self.resume() }
+                    if self.playbackRequested { self.resume(automatically: true) }
                 default:
                     break
                 }
@@ -577,11 +578,11 @@ final class PlayerModel: NSObject, ObservableObject {
             }
         }
         savePlaybackState()
-        resume()
+        resume(automatically: recovering)
     }
 
-    func resume() {
-        guard !interrupted, !callActive, let current else { return }
+    func resume(automatically: Bool = false) {
+        guard !callActive, !(automatically && interrupted), let current else { return }
         if player.currentItem == nil {
             play(current, queue: queue, session: session, startPosition: position)
             return
@@ -591,6 +592,8 @@ final class PlayerModel: NSObject, ObservableObject {
             #if os(iOS)
             try configureAudioSession()
             try AVAudioSession.sharedInstance().setActive(true)
+            // Interruption-ended notifications are not guaranteed; successful activation clears stale state.
+            interrupted = false
             refreshAudioOutputs()
             #endif
             playbackRequested = true
@@ -651,6 +654,7 @@ final class PlayerModel: NSObject, ObservableObject {
     }
 
     func next(automatic: Bool = false) {
+        guard !automatic || (!interrupted && !callActive) else { return }
         guard let current, !queue.isEmpty,
               let index = queue.firstIndex(where: { $0.id == current.id }) else { return }
         if automatic && mode == .repeatOne {
@@ -798,8 +802,8 @@ final class PlayerModel: NSObject, ObservableObject {
             player.pause()
             playing = false
             updateNowPlaying()
-        } else if playbackRequested && !interrupted {
-            resume()
+        } else if playbackRequested {
+            resume(automatically: true)
         }
     }
 
