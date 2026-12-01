@@ -247,6 +247,17 @@ final class PlayerModel: NSObject, ObservableObject {
     #if os(iOS)
     private let callObserver = CXCallObserver()
     private var manualAudioRouting = false
+    private var foregroundObserver: NSObjectProtocol?
+    private var callInterrupted = false
+    private var interruptionBeganUptime: TimeInterval?
+    private var callEndedUptime: TimeInterval?
+    private var autoResumeTask: Task<Void, Never>?
+    private var autoResumeGeneration = 0
+    private var autoResumeBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    var activateAudioSessionOverride: (() throws -> Void)?
+    var isOtherAudioPlayingOverride: (() -> Bool)?
+    var callResumeFallbackDelay: TimeInterval = 0.8
+    var autoResumeRetryDelays: [TimeInterval] = [0.25, 0.6, 1.2, 2.0]
     let nowPlayingSession: MPNowPlayingSession
     var nowPlayingInfoCenter: MPNowPlayingInfoCenter { nowPlayingSession.nowPlayingInfoCenter }
     #else
@@ -341,43 +352,24 @@ final class PlayerModel: NSObject, ObservableObject {
         interruptionObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] notification in
             let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             let options = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-            Task { @MainActor [weak self] in
-                guard let self, !self.isCastingDLNA else { return }
-                if type == AVAudioSession.InterruptionType.began.rawValue {
-                    self.interrupted = true
-                    // Preserve user intent even when AVPlayer has already reported the system pause.
-                    self.player.pause()
-                    self.directAirPlay?.flush()
-                    self.playing = false
-                    self.updateNowPlaying()
-                } else if type == AVAudioSession.InterruptionType.ended.rawValue {
-                    guard self.interrupted else { return }
-                    self.interrupted = false
-                    let shouldResume = self.playbackRequested &&
-                        AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
-                    self.playbackRequested = shouldResume
-                    if shouldResume { self.resume(automatically: true) }
-                }
+            let reason = notification.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt
+            let wasSuspended = reason == 1 // AVAudioSession.InterruptionReason.appWasSuspended (deprecated in iOS 16)
+            Self.onMainActor { [weak self] in
+                self?.handleAudioInterruption(type: type, options: options, wasSuspended: wasSuspended)
             }
         }
         routeObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] notification in
             guard let value = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: value) else { return }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.refreshAudioOutputs()
-                guard !self.isCastingDLNA else { return }
-                switch reason {
-                case .oldDeviceUnavailable:
-                    if self.directAirPlayID != nil {
-                        if self.playbackRequested { self.resume(automatically: true) }
-                    } else { self.pause() }
-                case .newDeviceAvailable, .routeConfigurationChange:
-                    // Recover a system pause during routing without waiting for the UI to become active.
-                    if self.playbackRequested { self.resume(automatically: true) }
-                default:
-                    break
-                }
+            let previousPorts = (notification.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription)?
+                .outputs.map(\.portType) ?? []
+            Self.onMainActor { [weak self] in
+                self?.handleAudioRouteChange(reason: reason, previousPorts: previousPorts)
+            }
+        }
+        foregroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Self.onMainActor { [weak self] in
+                self?.handleApplicationDidBecomeActive()
             }
         }
         try? configureAudioSession()
@@ -539,7 +531,14 @@ final class PlayerModel: NSObject, ObservableObject {
         restored = true
         self.queue = session == nil ? queue.filter { localAudio($0) != nil } : queue
         self.session = session
-        if !recovering { linkRetried = false }
+        if !recovering {
+            linkRetried = false
+            #if os(iOS)
+            callInterrupted = false
+            callEndedUptime = nil
+            cancelAutoResume()
+            #endif
+        }
         playbackRequested = false
         reachedEnd = false
         cacheRequested = false
@@ -590,9 +589,8 @@ final class PlayerModel: NSObject, ObservableObject {
                     self.linkRetried = true
                     let position = self.position
                     let resume = self.playbackRequested
-                    self.play(track, queue: self.queue, session: session, recovering: true)
+                    self.play(track, queue: self.queue, session: session, recovering: true, autoplay: resume)
                     self.seek(position)
-                    if !resume { self.pause() }
                 } else {
                     self.error = message
                     self.pause()
@@ -621,10 +619,20 @@ final class PlayerModel: NSObject, ObservableObject {
             }
         }
         savePlaybackState()
-        if autoplay { resume(automatically: recovering) } else { pause() }
+        if autoplay {
+            if recovering { playbackRequested = true }
+            resume(automatically: recovering)
+        } else {
+            pause()
+        }
     }
 
     func resume(automatically: Bool = false) {
+        resumePlayback(automatically: automatically, allowStaleInterruption: false)
+    }
+
+    @discardableResult
+    private func resumePlayback(automatically: Bool, allowStaleInterruption: Bool, scheduleRetriesOnFailure: Bool = true) -> Bool {
         if let device = dlnaDevice, let current {
             if dlnaTrackID != current.id { startDLNAPlayback(current, autoplay: true) }
             else {
@@ -639,20 +647,20 @@ final class PlayerModel: NSObject, ObservableObject {
                     updateNowPlaying()
                 }
             }
-            return
+            return true
         }
-        guard !callActive, !(automatically && interrupted), let current else { return }
+        guard !callActive, !(automatically && interrupted && !allowStaleInterruption), let current else { return false }
         if player.currentItem == nil {
             play(current, queue: queue, session: session, startPosition: position)
-            return
+            return playing
         }
         if reachedEnd || (duration > 0 && position >= duration) { seek(0) }
         do {
             #if os(iOS)
-            try configureAudioSession()
-            try AVAudioSession.sharedInstance().setActive(true)
+            try activateAudioSession()
             // Interruption-ended notifications are not guaranteed; successful activation clears stale state.
             interrupted = false
+            interruptionBeganUptime = nil
             refreshAudioOutputs()
             #endif
             playbackRequested = true
@@ -660,13 +668,41 @@ final class PlayerModel: NSObject, ObservableObject {
             player.play()
             playing = player.timeControlStatus != .paused
             updateNowPlaying()
+            #if os(iOS)
+            if playing {
+                callInterrupted = false
+                if !automatically { callEndedUptime = nil }
+                cancelAutoResume()
+                return true
+            }
+            if automatically && scheduleRetriesOnFailure {
+                scheduleAutoResume(initialDelay: nil, clearStaleInterruption: allowStaleInterruption)
+            }
+            return false
+            #else
+            return playing
+            #endif
         } catch {
+            #if os(iOS)
+            if automatically {
+                if scheduleRetriesOnFailure {
+                    scheduleAutoResume(initialDelay: nil, clearStaleInterruption: allowStaleInterruption)
+                }
+                return false
+            }
+            #endif
             self.error = error.localizedDescription
             pause()
+            return false
         }
     }
     func pause() {
         playbackRequested = false
+        #if os(iOS)
+        callInterrupted = false
+        callEndedUptime = nil
+        cancelAutoResume()
+        #endif
         if let device = dlnaDevice {
             let generation = dlnaGeneration
             enqueueDLNA { [self] in
@@ -878,9 +914,136 @@ final class PlayerModel: NSObject, ObservableObject {
         try audioSession.setCategory(.playback, mode: .default, policy: policy)
     }
 
+    private nonisolated static func onMainActor(_ work: @escaping @MainActor @Sendable () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(work)
+        } else {
+            Task { @MainActor in work() }
+        }
+    }
+
     private func activateNowPlayingSession(manually: Bool = false) {
-        guard manually || playing || playbackRequested else { return }
+        guard manually || playing || (playbackRequested && !interrupted && !callActive) else { return }
         nowPlayingSession.becomeActiveIfPossible()
+    }
+
+    private func activateAudioSession() throws {
+        if let activateAudioSessionOverride {
+            try activateAudioSessionOverride()
+            return
+        }
+        try configureAudioSession()
+        try AVAudioSession.sharedInstance().setActive(true)
+    }
+
+    private func otherAudioPlayingNow() -> Bool {
+        isOtherAudioPlayingOverride?() ?? AVAudioSession.sharedInstance().isOtherAudioPlaying
+    }
+
+    private func interruptionStartedRecently(within window: TimeInterval = 2.0) -> Bool {
+        guard let started = interruptionBeganUptime else { return false }
+        return ProcessInfo.processInfo.systemUptime - started <= window
+    }
+
+    private func callEndedRecently(within window: TimeInterval = 3.0) -> Bool {
+        guard let ended = callEndedUptime else { return false }
+        return ProcessInfo.processInfo.systemUptime - ended <= window
+    }
+
+    private func beginAutoResumeBackgroundTask() {
+        guard Bundle.main.bundleURL.pathExtension == "app",
+              autoResumeBackgroundTask == .invalid else { return }
+        autoResumeBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "ResonaCallAutoResume") { [weak self] in
+            Self.onMainActor { [weak self] in
+                self?.cancelAutoResume()
+            }
+        }
+    }
+
+    private func endAutoResumeBackgroundTask() {
+        guard autoResumeBackgroundTask != .invalid else { return }
+        let taskID = autoResumeBackgroundTask
+        autoResumeBackgroundTask = .invalid
+        UIApplication.shared.endBackgroundTask(taskID)
+    }
+
+    private func cancelAutoResume() {
+        autoResumeGeneration &+= 1
+        autoResumeTask?.cancel()
+        autoResumeTask = nil
+        endAutoResumeBackgroundTask()
+    }
+
+    private func scheduleAutoResume(initialDelay: TimeInterval?, clearStaleInterruption: Bool) {
+        cancelAutoResume()
+        let generation = autoResumeGeneration
+        beginAutoResumeBackgroundTask()
+        var delays = autoResumeRetryDelays
+        if let initialDelay, initialDelay > 0 {
+            delays.insert(initialDelay, at: 0)
+        }
+        autoResumeTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.autoResumeGeneration == generation {
+                    self.autoResumeTask = nil
+                    self.endAutoResumeBackgroundTask()
+                }
+            }
+            for delay in delays {
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                }
+                guard !Task.isCancelled, let self, self.autoResumeGeneration == generation else { return }
+                guard !self.isCastingDLNA, !self.callActive, self.playbackRequested,
+                      !self.playing || self.player.timeControlStatus == .paused else { return }
+                if self.interrupted {
+                    guard clearStaleInterruption && self.callInterrupted else { return }
+                    if self.otherAudioPlayingNow() { continue }
+                }
+                if self.resumePlayback(
+                    automatically: true,
+                    allowStaleInterruption: clearStaleInterruption && self.callInterrupted,
+                    scheduleRetriesOnFailure: false
+                ) {
+                    return
+                }
+            }
+        }
+    }
+
+    private func handleAudioInterruption(type: UInt?, options: UInt, wasSuspended: Bool) {
+        guard !isCastingDLNA else { return }
+        if type == AVAudioSession.InterruptionType.began.rawValue {
+            guard !wasSuspended else { return }
+            if !interrupted {
+                interruptionBeganUptime = ProcessInfo.processInfo.systemUptime
+            }
+            interrupted = true
+            if callActive && playbackRequested {
+                callInterrupted = true
+            }
+            cancelAutoResume()
+            // Preserve user intent even when AVPlayer has already reported the system pause.
+            player.pause()
+            directAirPlay?.flush()
+            playing = false
+            updateNowPlaying()
+        } else if type == AVAudioSession.InterruptionType.ended.rawValue {
+            guard interrupted else { return }
+            interrupted = false
+            interruptionBeganUptime = nil
+            let shouldResume = playbackRequested &&
+                (AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) || callInterrupted)
+            playbackRequested = shouldResume
+            guard shouldResume else {
+                callInterrupted = false
+                cancelAutoResume()
+                return
+            }
+            if !callActive {
+                resume(automatically: true)
+            }
+        }
     }
 
     func handleCallStateChanged(active: Bool) {
@@ -888,14 +1051,88 @@ final class PlayerModel: NSObject, ObservableObject {
         callActive = active
         guard !isCastingDLNA else { return }
         if active {
+            if playbackRequested && (!interrupted || interruptionStartedRecently()) {
+                callInterrupted = true
+            }
+            callEndedUptime = nil
+            cancelAutoResume()
             // Some VoIP calls change call state without a matching audio interruption.
             player.pause()
             directAirPlay?.flush()
             playing = false
             updateNowPlaying()
         } else if playbackRequested {
-            resume(automatically: true)
+            callEndedUptime = ProcessInfo.processInfo.systemUptime
+            if interrupted {
+                if callInterrupted {
+                    scheduleAutoResume(initialDelay: callResumeFallbackDelay, clearStaleInterruption: true)
+                }
+            } else {
+                resume(automatically: true)
+            }
+        } else {
+            callInterrupted = false
+            callEndedUptime = nil
+            cancelAutoResume()
         }
+    }
+
+    static func shouldPauseForUnavailableRoute(previousPorts: [AVAudioSession.Port], currentPorts: [AVAudioSession.Port]) -> Bool {
+        guard !previousPorts.isEmpty else { return true }
+        let isExternal: (AVAudioSession.Port) -> Bool = {
+            switch $0 {
+            case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE,
+                 .headphones, .headsetMic, .usbAudio, .lineOut, .carAudio, .airPlay:
+                return true
+            default:
+                return false
+            }
+        }
+        guard previousPorts.contains(where: isExternal) else { return false }
+        let isBluetooth: (AVAudioSession.Port) -> Bool = {
+            $0 == .bluetoothA2DP || $0 == .bluetoothHFP || $0 == .bluetoothLE
+        }
+        if previousPorts.contains(where: isBluetooth) && currentPorts.contains(where: isBluetooth) {
+            return false
+        }
+        return true
+    }
+
+    private func handleAudioRouteChange(reason: AVAudioSession.RouteChangeReason, previousPorts: [AVAudioSession.Port]) {
+        refreshAudioOutputs()
+        guard !isCastingDLNA else { return }
+        let currentPorts = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
+        switch reason {
+        case .oldDeviceUnavailable:
+            if directAirPlayID != nil {
+                if playbackRequested { resume(automatically: true) }
+            } else if Self.shouldPauseForUnavailableRoute(previousPorts: previousPorts, currentPorts: currentPorts) {
+                pause()
+            } else if playbackRequested {
+                resume(automatically: true)
+            }
+        case .newDeviceAvailable, .routeConfigurationChange:
+            // Recover a system pause during routing without waiting for the UI to become active.
+            if playbackRequested { resume(automatically: true) }
+        case .categoryChange, .override:
+            if playbackRequested && !callActive && (!playing || player.timeControlStatus == .paused) && (callInterrupted || callEndedRecently()) {
+                resume(automatically: true)
+            }
+        default:
+            break
+        }
+    }
+
+    func handleApplicationDidBecomeActive() {
+        guard !isCastingDLNA else { return }
+        let active = callObserver.calls.contains { !$0.hasEnded }
+        if callActive != active {
+            handleCallStateChanged(active: active)
+            return
+        }
+        guard !callActive, playbackRequested, !playing || player.timeControlStatus == .paused, callInterrupted || callEndedRecently() else { return }
+        if interrupted && otherAudioPlayingNow() { return }
+        resumePlayback(automatically: true, allowStaleInterruption: callInterrupted)
     }
 
     func prepareForAudioRouteSelection() {
@@ -1267,6 +1504,11 @@ extension PlayerModel {
             enqueueDLNA(requireCurrentRoute: false) { [self] in try? await dlnaClient.control(previous, action: "Stop") }
         }
         if device != nil {
+            #if os(iOS)
+            callInterrupted = false
+            callEndedUptime = nil
+            cancelAutoResume()
+            #endif
             player.replaceCurrentItem(with: nil)
             if let current { startDLNAPlayback(current, autoplay: wasPlaying) }
         } else {
@@ -1384,9 +1626,9 @@ extension PlayerModel {
 #if os(iOS)
 extension PlayerModel: CXCallObserverDelegate {
     nonisolated func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.handleCallStateChanged(active: self.callObserver.calls.contains { !$0.hasEnded })
+        let active = !call.hasEnded || callObserver.calls.contains { !$0.hasEnded && $0.uuid != call.uuid }
+        Self.onMainActor { [weak self] in
+            self?.handleCallStateChanged(active: active)
         }
     }
 }

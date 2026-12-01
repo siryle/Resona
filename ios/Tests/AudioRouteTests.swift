@@ -248,8 +248,118 @@ struct AudioRouteTests: App {
         await interruption(.began)
         await interruption(.ended)
         player.handleCallStateChanged(active: false)
-        await route(.newDeviceAvailable)
-        check(engine.rate == 0, "Hangup restarted audio after a non-resumable interruption")
+        await settle()
+        check(engine.rate > 0 && player.playing, "Hangup did not resume audio after a call interruption without shouldResume")
+
+        await interruption(.began)
+        player.handleCallStateChanged(active: true)
+        player.handleCallStateChanged(active: false)
+        await interruption(.ended)
+        check(engine.rate > 0 && player.playing, "Late non-resumable call interruption end after hangup must still resume")
+
+        let defaultFallbackDelay = player.callResumeFallbackDelay
+        let defaultRetryDelays = player.autoResumeRetryDelays
+        player.callResumeFallbackDelay = 0.35
+        player.autoResumeRetryDelays = [0.15, 0.15]
+        player.handleCallStateChanged(active: true)
+        await interruption(.began)
+        player.handleCallStateChanged(active: false)
+        await settle()
+        check(engine.rate == 0 && !player.playing, "Fallback resume fired before giving interruption(.ended) a brief window")
+        await waitFor("Hangup fallback did not resume audio when interruption(.ended) was missing") { engine.rate > 0 && player.playing }
+
+        var otherAudioPlaying = true
+        player.isOtherAudioPlayingOverride = { otherAudioPlaying }
+        player.autoResumeRetryDelays = [0.25, 0.25, 0.25]
+        player.handleCallStateChanged(active: true)
+        await interruption(.began)
+        player.handleCallStateChanged(active: false)
+        try await Task.sleep(nanoseconds: 450_000_000)
+        check(engine.rate == 0 && !player.playing, "Fallback resume started while another audio session was still playing")
+        otherAudioPlaying = false
+        await waitFor("Fallback resume did not recover once other audio stopped") { engine.rate > 0 && player.playing }
+        player.isOtherAudioPlayingOverride = nil
+
+        var activationAttempts = 0
+        player.activateAudioSessionOverride = {
+            activationAttempts += 1
+            if activationAttempts <= 2 {
+                throw NSError(domain: NSOSStatusErrorDomain, code: 560557684)
+            }
+        }
+        player.autoResumeRetryDelays = [0.15, 0.15, 0.15]
+        player.handleCallStateChanged(active: true)
+        await interruption(.began)
+        await interruption(.ended, options: [.shouldResume])
+        player.handleCallStateChanged(active: false)
+        await waitFor("Transient audio session activation failures after hangup did not retry and resume") { engine.rate > 0 && player.playing }
+        check(activationAttempts == 3 && player.error == nil,
+              "Transient post-hangup activation failures should retry quietly without surfacing an error")
+        player.activateAudioSessionOverride = nil
+
+        player.handleCallStateChanged(active: true)
+        await interruption(.began)
+        player.handleCallStateChanged(active: false)
+        player.pause()
+        try await Task.sleep(nanoseconds: 600_000_000)
+        check(engine.rate == 0 && !player.playing, "User pause while post-hangup retry was pending was overridden")
+
+        player.resume()
+        await settle()
+        NotificationCenter.default.post(
+            name: AVAudioSession.interruptionNotification,
+            object: session,
+            userInfo: [
+                AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue,
+                AVAudioSessionInterruptionReasonKey: UInt(1) // AVAudioSession.InterruptionReason.appWasSuspended
+            ]
+        )
+        await settle()
+        check(engine.rate > 0 && player.playing, "Delayed appWasSuspended interruption paused active playback")
+
+        player.handleCallStateChanged(active: true)
+        await interruption(.began)
+        await interruption(.ended, options: [.shouldResume])
+        player.handleCallStateChanged(active: false)
+        await settle()
+        check(engine.rate > 0 && player.playing, "Call hangup must resume before testing post-call route recovery")
+        engine.pause()
+        await route(.categoryChange)
+        check(engine.rate > 0 && player.playing, "Post-hangup categoryChange route transition did not recover playback")
+        engine.pause()
+        await route(.override)
+        check(engine.rate > 0 && player.playing, "Post-hangup override route transition did not recover playback")
+
+        player.activateAudioSessionOverride = { throw NSError(domain: NSOSStatusErrorDomain, code: 560557684) }
+        player.callResumeFallbackDelay = 0.05
+        player.autoResumeRetryDelays = [0.05]
+        player.handleCallStateChanged(active: true)
+        await interruption(.began)
+        player.handleCallStateChanged(active: false)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        check(engine.rate == 0 && !player.playing, "Playback resumed unexpectedly while session activation was blocked")
+        player.activateAudioSessionOverride = nil
+        player.handleApplicationDidBecomeActive()
+        await settle()
+        check(engine.rate > 0 && player.playing, "Returning to foreground did not recover a missed post-call resume")
+
+        player.callResumeFallbackDelay = defaultFallbackDelay
+        player.autoResumeRetryDelays = defaultRetryDelays
+
+        check(!PlayerModel.shouldPauseForUnavailableRoute(previousPorts: [.bluetoothA2DP], currentPorts: [.bluetoothHFP]),
+              "Bluetooth A2DP to HFP switch must not pause playback intent")
+        check(!PlayerModel.shouldPauseForUnavailableRoute(previousPorts: [.bluetoothHFP], currentPorts: [.bluetoothA2DP]),
+              "Bluetooth HFP to A2DP switch must not pause playback intent")
+        check(!PlayerModel.shouldPauseForUnavailableRoute(previousPorts: [.builtInReceiver], currentPorts: [.builtInSpeaker]),
+              "Built-in receiver to speaker switch must not pause playback intent")
+        check(PlayerModel.shouldPauseForUnavailableRoute(previousPorts: [.headphones], currentPorts: [.builtInSpeaker]),
+              "Unplugging wired headphones must pause playback")
+        check(PlayerModel.shouldPauseForUnavailableRoute(previousPorts: [.bluetoothA2DP], currentPorts: [.builtInSpeaker]),
+              "Disconnecting Bluetooth headphones must pause playback")
+        check(PlayerModel.shouldPauseForUnavailableRoute(previousPorts: [.bluetoothHFP], currentPorts: [.builtInSpeaker]),
+              "Disconnecting Bluetooth HFP must pause playback")
+        check(PlayerModel.shouldPauseForUnavailableRoute(previousPorts: [], currentPorts: [.builtInSpeaker]),
+              "Unknown unavailable previous route must keep conservative pause behavior")
 
         player.resume()
         await settle()
