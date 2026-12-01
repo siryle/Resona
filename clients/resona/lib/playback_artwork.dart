@@ -129,7 +129,7 @@ class _PlaybackArtworkState extends State<PlaybackArtwork>
   void _syncRotation() {
     final rotating = widget.playing &&
         !MediaQuery.disableAnimationsOf(context) &&
-        TickerMode.of(context);
+        TickerMode.valuesOf(context).enabled;
     if (rotating) {
       if (!_rotation.isAnimating) _rotation.repeat();
     } else {
