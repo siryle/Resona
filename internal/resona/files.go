@@ -230,18 +230,21 @@ func (s *Server) recoverFileOperation() error {
 	} else if originalErr != nil {
 		return errors.New("file operation recovery: original entry unavailable")
 	}
+	publishDone := true
 	if pending.CopyStage != "" {
 		target, _, err := s.fileRoot(pending.TargetRoot)
 		if err != nil {
 			return err
 		}
+		_, stageErr := target.Lstat(pending.CopyStage)
+		publishDone = errors.Is(stageErr, os.ErrNotExist)
 		err = target.RemoveAll(pending.CopyStage)
 		target.Close()
 		if err != nil {
 			return err
 		}
 	}
-	if pending.Action != "delete" && pending.Destination != "" && pending.Hidden != pending.Destination {
+	if pending.Action != "delete" && pending.Destination != "" && pending.Hidden != pending.Destination && publishDone {
 		target, _, err := s.fileRoot(pending.TargetRoot)
 		if err != nil {
 			return err
@@ -351,8 +354,8 @@ func (s *Server) operateFiles(w http.ResponseWriter, r *http.Request) {
 	paths := make([]string, len(body.Paths))
 	for i, value := range body.Paths {
 		paths[i], err = s.managedLocation(body.Root, value)
-		if err != nil || paths[i] == "." || paths[i] == "" {
-			apiError(w, 400, "不允许对文件系统根目录执行批量修改或删除")
+		if err != nil || paths[i] == "." || paths[i] == "" || (body.Action != "copy" && s.isProtectedFilePath(filepath.Join(sourceDir, paths[i]))) {
+			apiError(w, 400, "不允许对文件系统根目录或系统保护目录执行批量修改或删除")
 			return
 		}
 		for k := 0; k < i; k++ {
@@ -379,11 +382,75 @@ func (s *Server) operateFiles(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, 200, map[string]int{"completed": completed})
 }
 
+var errCrossDeviceRename = errors.New("cross-device rename")
+
+func (s *Server) isProtectedFilePath(fullPath string) bool {
+	fullPath = filepath.Clean(fullPath)
+	resolvedPath := fullPath
+	if resolved, err := filepath.EvalSymlinks(fullPath); err == nil {
+		resolvedPath = resolved
+	}
+	pluginInbox := s.store.pluginInbox(s.config)
+	strmDir := filepath.Join(s.config.DataDir, "cloud115", "strm")
+	protectedRoots := []string{
+		s.config.LibraryDir,
+		s.config.InboxDir,
+		s.config.DataDir,
+		pluginInbox,
+		strmDir,
+	}
+	for _, root := range protectedRoots {
+		if root == "" {
+			continue
+		}
+		cleanRoot := filepath.Clean(root)
+		resolvedRoot := cleanRoot
+		if resolved, err := filepath.EvalSymlinks(cleanRoot); err == nil {
+			resolvedRoot = resolved
+		}
+		if within(fullPath, cleanRoot) || within(resolvedPath, resolvedRoot) {
+			return true
+		}
+	}
+	if s.config.DataDir != "" {
+		cleanData := filepath.Clean(s.config.DataDir)
+		resolvedData := cleanData
+		if resolved, err := filepath.EvalSymlinks(cleanData); err == nil {
+			resolvedData = resolved
+		}
+		inManagedDataSubdir := false
+		for _, allowed := range []string{pluginInbox, strmDir} {
+			cleanAllowed := filepath.Clean(allowed)
+			resolvedAllowed := cleanAllowed
+			if resolved, err := filepath.EvalSymlinks(cleanAllowed); err == nil {
+				resolvedAllowed = resolved
+			}
+			if within(cleanAllowed, fullPath) || within(resolvedAllowed, resolvedPath) {
+				inManagedDataSubdir = true
+				break
+			}
+		}
+		inData := within(cleanData, fullPath) || within(resolvedData, resolvedPath)
+		if inData && !inManagedDataSubdir {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) operateFile(ctx context.Context, body fileOperation, source *os.Root, sourceDir, path string, target *os.Root, targetDir, dest string) error {
 	if !s.cloud.dataMu.TryLock() {
 		return errLibraryBusy
 	}
 	defer s.cloud.dataMu.Unlock()
+	err := s.operateFileWithCopyOption(ctx, body, source, sourceDir, path, target, targetDir, dest, false)
+	if errors.Is(err, errCrossDeviceRename) {
+		return s.operateFileWithCopyOption(ctx, body, source, sourceDir, path, target, targetDir, dest, true)
+	}
+	return err
+}
+
+func (s *Server) operateFileWithCopyOption(ctx context.Context, body fileOperation, source *os.Root, sourceDir, path string, target *os.Root, targetDir, dest string, forceCopy bool) error {
 	action := body.Action
 	if err := ctx.Err(); err != nil {
 		return err
@@ -401,7 +468,7 @@ func (s *Server) operateFile(ctx context.Context, body fileOperation, source *os
 		}
 	}
 	sameRoot := false
-	if action != "delete" {
+	if action != "delete" && !forceCopy {
 		originalInfo, statErr := source.Lstat(path)
 		parentInfo, parentErr := target.Stat(filepath.Dir(dest))
 		if statErr != nil || parentErr != nil {
@@ -435,6 +502,14 @@ func (s *Server) operateFile(ctx context.Context, body fileOperation, source *os
 		if sameRoot && action != "delete" && action != "copy" {
 			next = dest
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if copyStage != "" {
+			if _, err := target.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+				return errors.New("目标已存在，已保留原文件，请使用其他名称")
+			}
+		}
 		pending := pendingFileOperation{Action: action, Root: "filesystem", Path: path,
 			TargetRoot: "filesystem", Destination: dest, Hidden: next, CopyStage: copyStage,
 			Tracks: map[string]DiskTrack{}, CloudItems: map[string]CloudItem{}}
@@ -452,13 +527,7 @@ func (s *Server) operateFile(ctx context.Context, body fileOperation, source *os
 		if err := atomicJSON(s.fileJournal(), pending); err != nil {
 			return err
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if copyStage != "" {
-			if _, err := target.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
-				return errors.New("目标已存在，已保留原文件，请使用其他名称")
-			}
 			if err := target.Rename(copyStage, dest); err != nil {
 				return err
 			}
@@ -468,14 +537,12 @@ func (s *Server) operateFile(ctx context.Context, body fileOperation, source *os
 			return nil
 		}
 		if err := source.Rename(path, next); err != nil {
+			if sameRoot && errors.Is(err, syscall.EXDEV) && !forceCopy {
+				return errCrossDeviceRename
+			}
 			return err
 		}
 		moved = true
-		if sameRoot && action != "delete" {
-			if err := s.destinationPermissions(to); err != nil {
-				return err
-			}
-		}
 		removed := make(map[string]bool)
 		for id, disk := range st.Tracks {
 			if !within(from, disk.File) {
@@ -525,6 +592,11 @@ func (s *Server) operateFile(ctx context.Context, body fileOperation, source *os
 	})
 	if err != nil {
 		return err
+	}
+	if sameRoot && action != "delete" {
+		if permErr := s.destinationPermissions(to); permErr != nil {
+			s.logger.With("category", "system").Warn("目标权限更新未完全完成", "path", to, "error", permErr)
+		}
 	}
 	if err := os.Remove(s.fileJournal()); err != nil {
 		return errors.New("文件操作已保存，但恢复记录未能清理，请检查数据目录权限")

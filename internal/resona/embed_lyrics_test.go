@@ -83,10 +83,7 @@ func TestEmbedLyricsRealFormats(t *testing.T) {
 		t.Run(format, func(t *testing.T) {
 			s := testServer(t)
 			hasCover := format == "mp3" || format == "flac" || format == "m4a"
-			oldLyrics := ""
-			if format == "m4a" {
-				oldLyrics = "[00:00.01]Old"
-			}
+			oldLyrics := "[00:00.01]Old"
 			track := taggedAudioFixture(t, s, format, oldLyrics, hasCover)
 			audioDigest := streamDigest(t, track.Path, "0:a:0")
 			var coverDigest []byte
@@ -294,6 +291,51 @@ func TestMP3LyricsExcludeUnsupportedExtraStreams(t *testing.T) {
 	}
 	if metadata, err := readMetadata(context.Background(), current.Path); err != nil || metadata.TagLyrics != "[00:00.01]MP3 lyric" {
 		t.Fatal("MP3 lyrics missing", err)
+	}
+}
+
+func TestEmbedLyricsClearsConflictingAliasTags(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("requires ffmpeg")
+	}
+	s := testServer(t)
+	path := filepath.Join(s.config.LibraryDir, "Alias-Artist.ogg")
+	if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=0.3",
+		"-metadata", "title=Alias", "-metadata", "artist=Artist",
+		"-metadata", "lyrics=[00:00.01]Old Primary",
+		"-metadata", "UNSYNCEDLYRICS=[00:00.01]Old Alias",
+		path).CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	track, err := readMetadata(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	track.ID, track.Size, err = hashFile(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	track.Path, track.AddedAt = path, time.Now().UTC()
+	wanted := "[00:00.05]Canonical Fresh Lyrics"
+	lyric, _ := makeLyrics(wanted, "qq")
+	oldEmbedded, _ := makeLyrics(track.TagLyrics, "embedded")
+	if err := s.store.update(func(st *libraryState) error {
+		st.Tracks[track.ID] = DiskTrack{Track: track, File: path, Lyrics: lyric, EmbeddedLyrics: oldEmbedded, EmbeddedChecked: true}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := s.embedTrackLyrics(context.Background(), track.ID, true)
+	if err != nil {
+		t.Fatalf("embedTrackLyrics replace with alias failed: %v", err)
+	}
+	current, _ := s.store.Track(updated.ID)
+	meta, err := readMetadata(context.Background(), current.Path)
+	if err != nil || meta.TagLyrics != wanted {
+		t.Fatalf("expected %q, got %q (err=%v)", wanted, meta.TagLyrics, err)
+	}
+	if aliases := probeLyricsAliasKeys(context.Background(), current.Path); len(aliases) != 0 {
+		t.Fatalf("stale lyrics alias keys remained: %v", aliases)
 	}
 }
 

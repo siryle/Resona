@@ -8,6 +8,7 @@ import 'package:resona_client/android_audio.dart';
 import 'package:resona_client/api.dart';
 import 'package:resona_client/audio_output.dart';
 import 'package:resona_client/controller.dart';
+import 'package:resona_client/dlna.dart';
 
 const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
 
@@ -183,5 +184,29 @@ void main() {
       (_) {},
     );
     expect(controller.playing, isFalse);
+
+    controller.activeDlnaDevice = const DlnaDevice(
+      udn: 'cast-1',
+      name: 'Cast Speaker',
+      location: 'http://192.168.1.30/desc.xml',
+      avTransportControlUrl: 'http://192.168.1.30/avt',
+    );
+    controller.playing = true;
+    await messenger.handlePlatformMessage(
+      androidAudioChannel.name,
+      const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('outputsChanged', {
+          'devices': <Object>[],
+          'bluetoothDisconnected': true,
+        }),
+      ),
+      (_) {},
+    );
+    expect(controller.playing, isTrue);
+
+    controller.opening = true;
+    await audioHandler.pause();
+    expect(controller.playing, isTrue);
+    controller.opening = false;
   });
 }

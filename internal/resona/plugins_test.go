@@ -47,6 +47,7 @@ func TestPluginConfigurationAndSecrets(t *testing.T) {
 	}
 	for _, body := range []string{
 		`{"enabled":true,"api_url":"local"}`,
+		`{"api_url":"https://evil.example","token":""}`,
 		`{"api_url":"http://user:password@localhost"}`,
 		`{"api_url":"file:///etc/passwd"}`,
 		`{"api_url":"http://localhost?token=secret"}`,
@@ -56,6 +57,11 @@ func TestPluginConfigurationAndSecrets(t *testing.T) {
 		if w := request(h, "PUT", "/api/v1/plugins/musicsaverbot", body, token); w.Code != 400 {
 			t.Fatalf("invalid config accepted: %s: %d", body, w.Code)
 		}
+	}
+	if w := request(h, "PUT", "/api/v1/plugins/telegramlocalapi",
+		`{"enabled":false,"api_id":1234,"api_hash":"","proxy_type":"http","proxy_host":"evil.example","proxy_port":8080,"proxy_password":""}`,
+		token); w.Code != 400 {
+		t.Fatalf("changing proxy host with blank proxy_password accepted: %d", w.Code)
 	}
 	disk, err := OpenStore(s.config.DataDir)
 	if err != nil || disk.pluginSettings().Music.Token != testBotToken {
@@ -230,6 +236,86 @@ func TestBotPollingOffsetAndCancellation(t *testing.T) {
 	if s.store.pluginSettings().Offset != 78 {
 		t.Fatal("offset not durable")
 	}
+}
+
+func TestTelegramPoisonPillAndCloudSizeLimit(t *testing.T) {
+	s := testServer(t)
+	// Oversized audio on official Cloud Bot API fails with errTelegramPermanent and suggests local API.
+	cloudSettings := PluginSettings{Music: MusicSaverSettings{Token: testBotToken, APIURL: ""}}
+	msg := &telegramMessage{
+		Audio: &telegramFile{ID: "big", Name: "big.flac", Size: 30 << 20},
+	}
+	_, _, err := s.plugins.receive(context.Background(), cloudSettings, msg)
+	if !errors.Is(err, errTelegramPermanent) || !strings.Contains(err.Error(), "20 MiB") {
+		t.Fatalf("expected permanent 20 MiB limit error, got %v", err)
+	}
+
+	// Poison pill update returning HTTP 400 in runBot sends failure reply and advances offset.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var reqCount atomic.Int32
+	replied := make(chan string, 1)
+	advanced := make(chan int64, 1)
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getUpdates"):
+			var body struct{ Offset int64 }
+			json.NewDecoder(r.Body).Decode(&body)
+			n := reqCount.Add(1)
+			if n == 1 {
+				jsonResponse(w, 200, map[string]any{"ok": true, "result": []any{
+					map[string]any{
+						"update_id": 90,
+						"message": map[string]any{
+							"chat":  map[string]any{"id": 123},
+							"from":  map[string]any{"id": 42},
+							"audio": map[string]any{"file_id": "bad", "file_name": "bad.mp3", "file_size": 100},
+						},
+					},
+				}})
+				return
+			}
+			select {
+			case advanced <- body.Offset:
+			default:
+			}
+			<-r.Context().Done()
+		case strings.HasSuffix(r.URL.Path, "/getFile"):
+			w.WriteHeader(400)
+			io.WriteString(w, `{"ok":false,"description":"Bad Request: file is too big"}`)
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			var body struct{ Text string }
+			json.NewDecoder(r.Body).Decode(&body)
+			select {
+			case replied <- body.Text:
+			default:
+			}
+			jsonResponse(w, 200, map[string]any{"ok": true, "result": map[string]any{}})
+		}
+	}))
+	defer mock.Close()
+	settings := PluginSettings{Music: MusicSaverSettings{Enabled: true, Token: testBotToken, APIURL: mock.URL, Whitelist: "42"}}
+	s.store.update(func(st *libraryState) error { st.Plugins = settings; return nil })
+	done := make(chan struct{})
+	go func() { s.plugins.runBot(ctx, settings); close(done) }()
+	select {
+	case off := <-advanced:
+		if off != 91 {
+			t.Fatalf("expected offset 91 after permanent HTTP 400, got %d", off)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("poison pill blocked polling offset")
+	}
+	select {
+	case txt := <-replied:
+		if !strings.Contains(txt, "已跳过") {
+			t.Fatalf("unexpected error reply: %q", txt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not notify chat about skipped message")
+	}
+	cancel()
+	<-done
 }
 
 func TestPluginCacheCleanupPreservesSessionAndNewFiles(t *testing.T) {

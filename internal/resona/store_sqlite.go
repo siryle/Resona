@@ -567,6 +567,70 @@ func (s *Store) updateEntry(id string, fn func(*libraryState) error) error {
 	return nil
 }
 
+// replaceTrackID updates one re-tagged local track and affected job item references
+// without cloning or diffing the entire track table.
+func (s *Store) replaceTrackID(oldID, newID string, fn func(DiskTrack) (DiskTrack, error), rollback func() error) (err error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer func() {
+		if err != nil && rollback != nil {
+			err = errors.Join(err, rollback())
+		}
+	}()
+	oldTrack, ok := s.state.Tracks[oldID]
+	if !ok {
+		return errTrackChanged
+	}
+	if _, exists := s.state.Tracks[newID]; exists {
+		return errTrackChanged
+	}
+	nextTrack, err := fn(oldTrack)
+	if err != nil {
+		return err
+	}
+	type itemPatch struct {
+		jobIdx  int
+		jobID   string
+		itemIdx int
+		item    JobItem
+	}
+	var patches []itemPatch
+	for i, job := range s.state.Jobs {
+		for k, item := range job.Items {
+			if item.TrackID == oldID {
+				item.TrackID = newID
+				patches = append(patches, itemPatch{jobIdx: i, jobID: job.ID, itemIdx: k, item: item})
+			}
+		}
+	}
+	if err := s.transaction(func(tx *sql.Tx) error {
+		if _, err := tx.Exec("DELETE FROM tracks WHERE id=?", oldID); err != nil {
+			return err
+		}
+		visible := nextTrack.Remote == nil || s.state.Cloud.Items[newID].State != "skipped"
+		if err := saveTrack(tx, newID, DiskTrack{}, nextTrack, visible); err != nil {
+			return err
+		}
+		for _, patch := range patches {
+			if err := encodeRow(tx, "INSERT INTO job_items VALUES(?,?,?) ON CONFLICT(job_id,position) DO UPDATE SET data=excluded.data",
+				patch.item, patch.jobID, patch.itemIdx); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	delete(s.state.Tracks, oldID)
+	s.state.Tracks[newID] = nextTrack
+	for _, patch := range patches {
+		s.state.Jobs[patch.jobIdx].Items[patch.itemIdx] = patch.item
+	}
+	return nil
+}
+
 func (s *Store) dequeueProbe(id string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()

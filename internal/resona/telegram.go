@@ -60,13 +60,26 @@ func (p *Plugins) telegram(ctx context.Context, base, token, method string, body
 		if resp.StatusCode == 409 {
 			return errors.New("Telegram 轮询冲突，请停用使用相同 Token 的其他机器人或 Webhook")
 		}
-		return fmt.Errorf("Telegram 请求失败（HTTP %d），请核对凭据与服务状态", resp.StatusCode)
+		return telegramHTTPError{status: resp.StatusCode}
 	}
 	if result != nil && json.Unmarshal(envelope.Result, result) != nil {
 		return errors.New("Telegram 返回数据无效")
 	}
 	return nil
 }
+
+type telegramHTTPError struct {
+	status int
+}
+
+func (e telegramHTTPError) Error() string {
+	return fmt.Sprintf("Telegram 请求失败（HTTP %d），请核对凭据与服务状态", e.status)
+}
+
+var errTelegramPermanent = errors.New("telegram update cannot be processed")
+
+const telegramCloudMaxBytes = 20 << 20
+const telegramPoisonRetries = 5
 
 type telegramFile struct {
 	ID        string        `json:"file_id"`
@@ -107,6 +120,8 @@ func (p *Plugins) runBot(ctx context.Context, settings PluginSettings) {
 	base, token := p.botBase(settings), settings.Music.Token
 	offset := settings.Offset
 	pending := true
+	var failedUpdateID int64
+	failCount := 0
 	for ctx.Err() == nil {
 		if pending {
 			_, err := p.server.scanner.startPluginInbox(p.server.ctx)
@@ -139,12 +154,33 @@ func (p *Plugins) runBot(ctx context.Context, settings PluginSettings) {
 			if ctx.Err() != nil {
 				return
 			}
-			// Do not advance the durable offset until a complete file is published.
+			// Do not advance the durable offset until a complete file is published,
+			// unless the error is permanent or exceeds the poison-pill retry budget.
 			name, accepted, saveErr := p.receive(ctx, settings, update.Message)
 			if saveErr != nil {
-				p.setStatus("musicsaverbot", "error", saveErr.Error()+"；将重试此条消息")
-				pausePlugin(ctx, 5*time.Second)
-				break
+				if failedUpdateID == update.ID {
+					failCount++
+				} else {
+					failedUpdateID = update.ID
+					failCount = 1
+				}
+				var httpErr telegramHTTPError
+				permanent := errors.Is(saveErr, errTelegramPermanent) || (errors.As(saveErr, &httpErr) && httpErr.status == http.StatusBadRequest)
+				if !permanent && failCount < telegramPoisonRetries {
+					p.setStatus("musicsaverbot", "error", saveErr.Error()+"；将重试此条消息")
+					pausePlugin(ctx, 5*time.Second)
+					break
+				}
+				p.server.logger.With("category", "plugin").Warn("Telegram 消息处理失败，已跳过", "update", update.ID, "error", saveErr)
+				if update.Message != nil && update.Message.Chat.ID != 0 {
+					_ = p.telegram(ctx, base, token, "sendMessage", map[string]any{
+						"chat_id": update.Message.Chat.ID,
+						"text":    "保存失败（已跳过此消息）：" + saveErr.Error(),
+					}, nil)
+				}
+				failedUpdateID, failCount = 0, 0
+			} else {
+				failedUpdateID, failCount = 0, 0
 			}
 			next := update.ID + 1
 			if err := p.server.store.savePluginOffset(token, next); err != nil {
@@ -268,10 +304,16 @@ func (p *Plugins) receive(ctx context.Context, settings PluginSettings, message 
 		}
 	}
 	maxBytes := int64(2 << 30)
+	cloudLimit := p.botBase(settings) == "https://api.telegram.org"
 	if lyrics {
 		maxBytes = maxLyricsSize
+	} else if cloudLimit {
+		maxBytes = telegramCloudMaxBytes
 	}
 	if file.Size < 0 || file.Size > maxBytes {
+		if !lyrics && cloudLimit && file.Size > maxBytes {
+			return "", false, fmt.Errorf("%w: 文件超过 Telegram 官方 Bot API 的 20 MiB 下载限制，请启用内置本地 Bot API 后重试", errTelegramPermanent)
+		}
 		p.setStatus("musicsaverbot", "error", "已跳过超过大小限制的文件")
 		return "", false, nil
 	}

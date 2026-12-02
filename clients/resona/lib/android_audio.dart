@@ -63,14 +63,10 @@ class AndroidAudioHandler extends BaseAudioHandler {
   }
 
   @override
-  Future<void> play() async {
-    if (!controller.playing) await controller.toggle();
-  }
+  Future<void> play() => controller.resumePlayback();
 
   @override
-  Future<void> pause() async {
-    if (controller.playing) await controller.toggle();
-  }
+  Future<void> pause() => controller.pausePlayback();
 
   @override
   Future<void> seek(Duration position) =>
@@ -168,20 +164,22 @@ Future<void> initializeAndroidAudio(MusicController controller) async {
   controller.activateAudio = () async => await session.setActive(true);
   String? interruptedTrack;
   session.interruptionEventStream.listen((event) {
+    if (controller.isCastingDlna) return;
     if (event.begin) {
       interruptedTrack = controller.playing ? controller.current?.id : null;
-      if (controller.playing) unawaited(controller.toggle());
+      if (controller.playing) unawaited(controller.pausePlayback());
     } else if (event.type == AudioInterruptionType.pause &&
         interruptedTrack != null &&
         interruptedTrack == controller.current?.id &&
         !controller.playing) {
       interruptedTrack = null;
-      unawaited(controller.toggle());
+      unawaited(controller.resumePlayback());
     }
   });
   session.becomingNoisyEventStream.listen((_) {
     interruptedTrack = null;
-    if (controller.playing) unawaited(controller.toggle());
+    if (controller.isCastingDlna) return;
+    if (controller.playing) unawaited(controller.pausePlayback());
   });
 
   await bindAndroidAudioChannel(controller);

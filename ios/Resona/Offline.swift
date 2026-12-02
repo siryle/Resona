@@ -2,12 +2,114 @@ import Foundation
 import CryptoKit
 import SwiftUI
 import Darwin
+import ImageIO
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
+
+final class ArtworkCache: @unchecked Sendable {
+    static let shared = ArtworkCache()
+    private let cache = NSCache<NSString, PlatformImage>()
+    private let lock = NSLock()
+    private var inFlight: [String: Task<PlatformImage?, Never>] = [:]
+
+    private init() {
+        cache.countLimit = 150
+        cache.totalCostLimit = 64 * 1024 * 1024
+    }
+
+    @discardableResult
+    private func withLock<T>(_ work: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return work()
+    }
+
+    func cached(for key: String) -> PlatformImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func load(
+        key: String,
+        localURLs: [URL],
+        remoteURL: URL?,
+        token: String?,
+        maxPixelSize: Int
+    ) async -> PlatformImage? {
+        if let hit = cache.object(forKey: key as NSString) { return hit }
+        let task: Task<PlatformImage?, Never> = withLock {
+            if let existing = inFlight[key] { return existing }
+            let created = Task<PlatformImage?, Never>.detached(priority: .utility) { [self] in
+                defer { self.withLock { self.inFlight.removeValue(forKey: key) } }
+                for url in localURLs {
+                    if let (image, cost) = Self.decodeThumbnail(fileURL: url, maxPixelSize: maxPixelSize) {
+                        self.cache.setObject(image, forKey: key as NSString, cost: cost)
+                        return image
+                    }
+                }
+                guard let remoteURL else { return nil }
+                var req = URLRequest(url: remoteURL)
+                if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+                guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                      let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                      let (image, cost) = Self.decodeThumbnail(data: data, maxPixelSize: maxPixelSize) else {
+                    return nil
+                }
+                self.cache.setObject(image, forKey: key as NSString, cost: cost)
+                return image
+            }
+            inFlight[key] = created
+            return created
+        }
+        return await task.value
+    }
+
+    private static func decodeThumbnail(fileURL: URL, maxPixelSize: Int) -> (PlatformImage, Int)? {
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
+        return thumbnail(from: source, maxPixelSize: maxPixelSize)
+    }
+
+    private static func decodeThumbnail(data: Data, maxPixelSize: Int) -> (PlatformImage, Int)? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return thumbnail(from: source, maxPixelSize: maxPixelSize)
+    }
+
+    private static func thumbnail(from source: CGImageSource, maxPixelSize: Int) -> (PlatformImage, Int)? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize)
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let cost = cgImage.bytesPerRow * cgImage.height
+        #if os(iOS)
+        return (UIImage(cgImage: cgImage), cost)
+        #else
+        return (NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height)), cost)
+        #endif
+    }
+}
 
 struct OfflineStore: Sendable {
     static let shared = OfflineStore(root: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent(Bundle.main.bundleIdentifier ?? "app.resona", isDirectory: true)
         .appendingPathComponent("Downloads", isDirectory: true))
     let root: URL
+
+    init(root: URL) {
+        self.root = root
+        Self.sweepStaleDownloads(at: root)
+    }
+
+    static func sweepStaleDownloads(at root: URL) {
+        guard let items = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return }
+        for item in items where item.lastPathComponent.hasPrefix(".download-") {
+            try? FileManager.default.removeItem(at: item)
+        }
+    }
 
     private func directory(_ id: String) -> URL? {
         guard id.count == 64, id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
@@ -148,6 +250,7 @@ final class PlaybackCache: ObservableObject {
     @Published private(set) var clearing = false
     @Published private(set) var message: String?
     private let root: URL
+    let maxBytes: Int64
     private(set) var identity: Session?
     private(set) var store: OfflineStore?
     private var pending: [String: Task<Void, Never>] = [:]
@@ -155,8 +258,9 @@ final class PlaybackCache: ObservableObject {
     private var generation = 0
     private var favorites: [String: Bool] = [:]
 
-    init(root: URL) {
+    init(root: URL, maxBytes: Int64 = 2 * 1024 * 1024 * 1024) {
         self.root = root
+        self.maxBytes = maxBytes
         if let data = try? Data(contentsOf: root.appendingPathExtension("identity.json")),
            let saved = try? JSONDecoder().decode(Session.self, from: data) {
             activate(saved)
@@ -179,7 +283,66 @@ final class PlaybackCache: ObservableObject {
         store = OfflineStore(root: scoped)
     }
 
-    func audio(_ track: Track) -> URL? { store?.audio(track) }
+    nonisolated private static func evictLRU(at root: URL, limit: Int64, keeping keepID: String) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        struct Entry {
+            let id: String
+            let url: URL
+            let size: Int64
+            let mtime: Date
+        }
+        var total: Int64 = 0
+        var entries: [Entry] = []
+        for dir in items {
+            let values = try? dir.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
+            guard values?.isDirectory == true else { continue }
+            let id = dir.lastPathComponent
+            var size: Int64 = 0
+            var latest = values?.contentModificationDate ?? .distantPast
+            if let children = fm.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]) {
+                for case let file as URL in children {
+                    if let fv = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                       fv.isRegularFile == true {
+                        size += Int64(fv.fileSize ?? 0)
+                        if let d = fv.contentModificationDate, d > latest { latest = d }
+                    }
+                }
+            }
+            total += size
+            if id != keepID {
+                entries.append(Entry(id: id, url: dir, size: size, mtime: latest))
+            }
+        }
+        guard total > limit else { return }
+        entries.sort { $0.mtime < $1.mtime }
+        for entry in entries {
+            guard total > limit else { break }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                total -= entry.size
+            }
+        }
+    }
+
+    private func evictIfNeeded(keeping keepID: String) async {
+        guard let root = store?.root, maxBytes > 0 else { return }
+        let limit = maxBytes
+        await Task.detached(priority: .utility) {
+            Self.evictLRU(at: root, limit: limit, keeping: keepID)
+        }.value
+    }
+
+    func audio(_ track: Track) -> URL? {
+        guard let url = store?.audio(track) else { return nil }
+        let now = Date()
+        try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: url.path)
+        try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: url.deletingLastPathComponent().path)
+        return url
+    }
 
     func start(_ track: Track, session: Session) {
         guard !clearing else { return }
@@ -199,6 +362,7 @@ final class PlaybackCache: ObservableObject {
                     try store.updateFavorite(track.id, favorite: favorite)
                 }
                 guard !Task.isCancelled, generation == self.generation else { return }
+                await evictIfNeeded(keeping: track.id)
                 await refreshSize()
             } catch {
                 if !Task.isCancelled {

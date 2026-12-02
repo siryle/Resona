@@ -30,6 +30,7 @@ constexpr UINT kExit = WM_APP + 21;
 constexpr UINT kRegisterTray = WM_APP + 22;
 constexpr UINT kAudioOutputsChanged = WM_APP + 23;
 constexpr UINT kSmtcButton = WM_APP + 24;
+constexpr UINT kForceExitTimer = WM_APP + 25;
 constexpr wchar_t kSettings[] = L"Software\\Resona\\Desktop";
 constexpr wchar_t kLyricsClass[] = L"ResonaDesktopLyrics";
 enum Command : UINT {
@@ -602,12 +603,14 @@ DesktopIntegration::DesktopIntegration(HWND owner,
 }
 
 DesktopIntegration::~DesktopIntegration() {
+  *alive_ = false;
   if (audio_) {
     audio_->Shutdown();
     audio_.reset();
   }
   if (channel_) channel_->SetMethodCallHandler(nullptr);
   KillTimer(owner_, kRegisterTray);
+  KillTimer(owner_, kForceExitTimer);
   if (tray_added_) Shell_NotifyIcon(NIM_DELETE, &tray_);
   if (tray_.hIcon) DestroyIcon(tray_.hIcon);
   if (lyrics_) DestroyWindow(lyrics_);
@@ -667,8 +670,30 @@ void DesktopIntegration::Quit() {
     PostMessage(owner_, kExit, 0, 0);
     return;
   }
-  Action("quit");
   quitting_ = true;
+  SetTimer(owner_, kForceExitTimer, 3000, nullptr);
+  class QuitResult final : public flutter::MethodResult<Value> {
+   public:
+    QuitResult(HWND owner, std::shared_ptr<bool> alive)
+        : owner_(owner), alive_(std::move(alive)) {}
+
+   protected:
+    void SuccessInternal(const Value*) override {}
+    void ErrorInternal(const std::string&, const std::string&,
+                       const Value*) override {
+      FallbackExit();
+    }
+    void NotImplementedInternal() override { FallbackExit(); }
+
+   private:
+    void FallbackExit() {
+      if (*alive_) PostMessage(owner_, kExit, 0, 0);
+    }
+    HWND owner_;
+    std::shared_ptr<bool> alive_;
+  };
+  channel_->InvokeMethod(
+      "quit", nullptr, std::make_unique<QuitResult>(owner_, alive_));
 }
 
 std::optional<LRESULT> DesktopIntegration::HandleMessage(UINT message,
@@ -688,13 +713,20 @@ std::optional<LRESULT> DesktopIntegration::HandleMessage(UINT message,
         AddTrayIcon();
         return 0;
       }
+      if (wparam == kForceExitTimer) {
+        KillTimer(owner_, kForceExitTimer);
+        PostMessage(owner_, kExit, 0, 0);
+        return 0;
+      }
       break;
     case WM_NCLBUTTONDOWN:
     case WM_NCLBUTTONDBLCLK:
       if (wparam == HTCLOSE) {
         // DefWindowProc tracks the caption button in a nested message loop.
+        const auto alive = alive_;
         caption_close_ = true;
         const LRESULT result = DefWindowProc(owner_, message, wparam, lparam);
+        if (!*alive) return result;
         caption_close_ = false;
         return result;
       }
@@ -821,10 +853,13 @@ void DesktopIntegration::ShowMenu() {
   POINT cursor{};
   GetCursorPos(&cursor);
   SetForegroundWindow(owner_);
+  const auto alive = alive_;
+  const HWND owner = owner_;
   const UINT selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                                       cursor.x, cursor.y, 0, owner_, nullptr);
+                                       cursor.x, cursor.y, 0, owner, nullptr);
   DestroyMenu(menu);
-  PostMessage(owner_, WM_NULL, 0, 0);
+  if (!*alive) return;
+  PostMessage(owner, WM_NULL, 0, 0);
   switch (selected) {
     case kOpen: ShowMainWindow(); break;
     case kToggle: Action("toggle"); break;
@@ -870,7 +905,7 @@ void DesktopIntegration::Update(const Map& state) {
   UpdateSmtc();
 }
 
-void DesktopIntegration::NotifyAudioOutputs(bool initial) {
+void DesktopIntegration::NotifyAudioOutputs() {
   if (!audio_ || !initialized_ || quitting_) return;
   bool bluetooth_disconnected = false;
   const auto items = audio_->QueryOutputs(&bluetooth_disconnected, true);
@@ -879,8 +914,7 @@ void DesktopIntegration::NotifyAudioOutputs(bool initial) {
     signature += Narrow(item.id);
     signature += item.is_default ? "*|" : "|";
   }
-  if (!initial && !bluetooth_disconnected &&
-      signature == audio_->last_signature_) {
+  if (!bluetooth_disconnected && signature == audio_->last_signature_) {
     return;
   }
   audio_->last_signature_ = signature;
@@ -1040,7 +1074,6 @@ void DesktopIntegration::PaintLyrics() {
       Pen ink(Color(255, 255, 255, 255), 1.7f);
       ink.SetStartCap(LineCapRound);
       ink.SetEndCap(LineCapRound);
-      SolidBrush white(Color(255, 255, 255, 255));
       for (int i = 0; i < 3; ++i) g.DrawLine(&ink, 22.0f, 20.0f + i * 4, 36.0f, 20.0f + i * 4);
       for (int i = 0; i < 3; ++i) {
         const REAL x = 72.0f + i * 40;

@@ -6,6 +6,7 @@ import 'api.dart';
 
 class PlaybackCache {
   final Directory root;
+  final int maxCacheBytes;
   final Map<String, Track> tracks = {};
   final Set<String> downloads = {};
   final Map<String, Future<void>> _pending = {};
@@ -13,7 +14,8 @@ class PlaybackCache {
   final Set<HttpClient> _clients = {};
   Future<void> _mutations = Future.value();
   bool _clearing = false;
-  PlaybackCache(Directory base, Session session)
+  int _cachedSize = 0;
+  PlaybackCache(Directory base, Session session, {this.maxCacheBytes = 2 << 30})
     : root = Directory(
         '${base.path}/${sha256.convert(utf8.encode('${session.server}\n${session.username}'))}',
       );
@@ -50,9 +52,85 @@ class PlaybackCache {
     }
   }
 
-  int get size => root.existsSync()
-      ? root.listSync().whereType<File>().fold(0, (n, f) => n + f.lengthSync())
-      : 0;
+  int get size => _cachedSize;
+
+  Future<void> _refreshSize() async {
+    try {
+      if (!await root.exists()) {
+        _cachedSize = 0;
+        return;
+      }
+      var total = 0;
+      await for (final entity in root.list()) {
+        if (entity is File) total += await entity.length();
+      }
+      _cachedSize = total;
+    } catch (_) {
+      /* Preserve last known cache size if directory listing fails. */
+    }
+  }
+
+  Future<void> touch(Track track) async {
+    final file = audio(track);
+    try {
+      if (await file.exists()) {
+        await file.setLastModified(DateTime.now());
+      }
+    } catch (_) {
+      /* Ignore mtime updates on missing or read-only files. */
+    }
+  }
+
+  Future<void> _evictIfNeeded({String? keepTrackId}) async {
+    if (maxCacheBytes <= 0 || _clearing || !await root.exists()) return;
+    var total = 0;
+    await for (final entity in root.list()) {
+      if (entity is File) total += await entity.length();
+    }
+    if (total <= maxCacheBytes) return;
+    final candidates = <(String, DateTime)>[];
+    for (final entry in tracks.entries) {
+      final id = entry.key;
+      if (id == keepTrackId || downloads.contains(id)) continue;
+      final t = entry.value;
+      final a = audio(t);
+      DateTime modified;
+      try {
+        modified = await a.exists()
+            ? (await a.stat()).modified
+            : DateTime.fromMillisecondsSinceEpoch(0);
+      } catch (_) {
+        modified = DateTime.fromMillisecondsSinceEpoch(0);
+      }
+      candidates.add((id, modified));
+    }
+    candidates.sort((a, b) => a.$2.compareTo(b.$2));
+    for (final item in candidates) {
+      if (total <= maxCacheBytes) break;
+      final saved = tracks[item.$1];
+      if (saved == null) continue;
+      var deleted = 0;
+      for (final f in [
+        _metadata(saved),
+        audio(saved),
+        lyrics(saved),
+        cover(saved),
+      ]) {
+        try {
+          if (await f.exists()) {
+            final len = await f.length();
+            await f.delete();
+            deleted += len;
+          }
+        } on FileSystemException {
+          /* Ignore files currently held open by an audio decoder. */
+        }
+      }
+      if (!await _metadata(saved).exists()) tracks.remove(item.$1);
+      total -= deleted;
+    }
+    await _removeOrphans();
+  }
 
   Future<void> load() async {
     tracks.clear();
@@ -135,6 +213,7 @@ class PlaybackCache {
       }
     }
     await _removeOrphans();
+    await _refreshSize();
   }
 
   Future<void> _mutate(Future<void> Function() action) {
@@ -232,6 +311,7 @@ class PlaybackCache {
       tracks.remove(track.id);
       downloads.remove(track.id);
       await _removeOrphans();
+      await _refreshSize();
     });
   }
 
@@ -310,6 +390,7 @@ class PlaybackCache {
             }
           }
         }
+        await _evictIfNeeded(keepTrackId: track.id);
       }).then((_) => tracks[track.id]);
       if (_clearing || snapshot == null || !_sameContent(snapshot, track)) {
         return;
@@ -330,6 +411,7 @@ class PlaybackCache {
       client.close(force: true);
       _clients.remove(client);
       if (await partial.exists()) await partial.delete();
+      await _refreshSize();
     }
   }
 
@@ -360,6 +442,7 @@ class PlaybackCache {
       tracks.removeWhere((id, _) => !downloads.contains(id));
       await root.create(recursive: true);
       await _removeOrphans();
+      await _refreshSize();
     } finally {
       _clearing = false;
     }

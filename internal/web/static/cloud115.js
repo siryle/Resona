@@ -35,6 +35,7 @@ const cloud115 = {
     this.authLoading = false;
     this.profileRequest++;
     this.profileLoading = false;
+    this.profile = null;
     this.pathRequest++;
     this.pathAbort?.abort();
     this.closeFolders();
@@ -492,7 +493,6 @@ $("cloud-folder-use").addEventListener("click", () => {
 $("library-scope").addEventListener("change", async () => {
   state.library = $("library-scope").value;
   state.tracks = [];
-  state.albums = [];
   await loadSystem();
   await navigate(["overview", "tracks", "albums", "artists", "favorites", "manage"].includes(state.view) ? state.view : "tracks");
 });

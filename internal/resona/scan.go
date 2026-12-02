@@ -480,7 +480,6 @@ func (s *Scanner) run(ctx context.Context, j Job, importRoots ...string) {
 				report(err)
 				return nil
 			}
-			s.logger.Debug("处理音乐文件", "file", entry.Name(), "job", j.ID)
 			j.Processed++
 			j.Phase = "识别 · " + entry.Name()
 			detail := JobItem{Filename: entry.Name(), State: "processing", Source: "local"}
@@ -527,9 +526,9 @@ func (s *Scanner) run(ctx context.Context, j Job, importRoots ...string) {
 					for k := range j.Items {
 						if j.Items[k].TrackID == oldID {
 							j.Items[k].TrackID = updated.ID
+							markItems(k)
 						}
 					}
-					markItems(0)
 				}
 				return updated
 			}
@@ -703,13 +702,33 @@ func (s *Scanner) run(ctx context.Context, j Job, importRoots ...string) {
 		report(errors.New("音乐库目录无法确认（缺少标记且已索引文件都不存在），已跳过缺失曲目清理"))
 		return
 	}
+	s.store.mu.RLock()
+	type localEntry struct {
+		id   string
+		file string
+	}
+	local := make([]localEntry, 0, len(s.store.state.Tracks))
+	for id, t := range s.store.state.Tracks {
+		if t.Remote == nil {
+			local = append(local, localEntry{id: id, file: t.File})
+		}
+	}
+	s.store.mu.RUnlock()
+	var missing []string
+	for _, entry := range local {
+		if _, err := os.Stat(entry.file); errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, entry.id)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
 	if err := s.store.update(func(st *libraryState) error {
-		for id, t := range st.Tracks {
-			if t.Remote != nil {
-				continue
-			}
-			if _, err := os.Stat(t.File); errors.Is(err, os.ErrNotExist) {
-				delete(st.Tracks, id)
+		for _, id := range missing {
+			if t, ok := st.Tracks[id]; ok && t.Remote == nil {
+				if _, err := os.Stat(t.File); errors.Is(err, os.ErrNotExist) {
+					delete(st.Tracks, id)
+				}
 			}
 		}
 		return nil

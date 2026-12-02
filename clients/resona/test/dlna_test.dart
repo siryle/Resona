@@ -54,6 +54,13 @@ class PollingDlnaClient extends DlnaClient {
 
   @override
   Future<void> seek(DlnaDevice device, Duration position) async {}
+
+  int stopCalls = 0;
+
+  @override
+  Future<void> stop(DlnaDevice device) async {
+    stopCalls++;
+  }
 }
 
 void main() {
@@ -464,5 +471,104 @@ void main() {
     controller.updateNativeAudioOutputs([], bluetoothDisconnected: true);
     expect(controller.playing, isFalse);
     expect(controller.activeBluetoothOutput, isNull);
+  });
+
+  test('DLNA SSRF validation, 416 range bounds, and lifecycle stop work safely', () async {
+    expect(isSafeDlnaUri(Uri.parse('http://192.168.1.20/desc.xml')), isTrue);
+    expect(isSafeDlnaUri(Uri.parse('http://127.0.0.1:8080/desc.xml')), isTrue);
+    expect(isSafeDlnaUri(Uri.parse('http://[::1]:8080/desc.xml')), isTrue);
+    expect(isSafeDlnaUri(Uri.parse('http://speaker.local/desc.xml')), isTrue);
+    expect(isSafeDlnaUri(Uri.parse('http://8.8.8.8/desc.xml')), isFalse);
+    expect(isSafeDlnaUri(Uri.parse('http://169.254.169.254/latest')), isFalse);
+    expect(isSafeDlnaUri(Uri.parse('http://169.254.170.2/v2')), isFalse);
+    expect(isSafeDlnaUri(Uri.parse('http://[fd00:ec2::254]/')), isFalse);
+    expect(isSafeDlnaUri(Uri.parse('http://evil.example/desc.xml')), isFalse);
+
+    const poisonBaseXml = '''
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <URLBase>http://192.168.1.99:9000/</URLBase>
+  <device>
+    <friendlyName>Safe</friendlyName>
+    <UDN>uuid:safe-1</UDN>
+    <serviceList>
+      <service>
+        <serviceType>$dlnaAvTransportService</serviceType>
+        <controlURL>/avt</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>''';
+    final parsedSafe = parseUpnpDeviceXml(
+      'http://192.168.1.20:1400/desc.xml',
+      poisonBaseXml,
+    );
+    expect(parsedSafe, isNotNull);
+    expect(
+      parsedSafe!.avTransportControlUrl,
+      'http://192.168.1.20:1400/avt',
+    );
+
+    const poisonControlXml = '''
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <friendlyName>PoisonCtrl</friendlyName>
+    <UDN>uuid:bad-ctrl</UDN>
+    <serviceList>
+      <service>
+        <serviceType>$dlnaAvTransportService</serviceType>
+        <controlURL>http://192.168.1.99:9000/avt</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>''';
+    expect(
+      parseUpnpDeviceXml('http://192.168.1.20:1400/desc.xml', poisonControlXml),
+      isNull,
+    );
+
+    final lan = await DlnaMediaRelay.selectLanAddress();
+    if (lan != null) {
+      final tempDir = Directory.systemTemp.createTempSync('resona_dlna_416_');
+      addTearDown(() {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+      final audioFile = File('${tempDir.path}/sample.mp3')
+        ..writeAsBytesSync(List<int>.generate(256, (i) => i & 0xff));
+      final relay = DlnaMediaRelay(secret: 'secret-416');
+      addTearDown(relay.close);
+      final track = Track({
+        'id': 'trk-416',
+        'title': '416 Song',
+        'format': 'mp3',
+        'duration': 10.0,
+      });
+      final published = Uri.parse(
+        await relay.registerTrack(track, localFile: audioFile),
+      );
+      final target = Uri.parse(
+        'http://127.0.0.1:${published.port}${published.path}',
+      );
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      for (final header in ['bytes=500-600', 'bytes=10-5', 'bytes=-0', 'bytes=-']) {
+        final req = await client.getUrl(target);
+        req.headers.set(HttpHeaders.rangeHeader, header);
+        final resp = await req.close();
+        await resp.drain<void>();
+        expect(resp.statusCode, HttpStatus.requestedRangeNotSatisfiable);
+        expect(resp.headers.value(HttpHeaders.contentRangeHeader), 'bytes */256');
+      }
+    }
+
+    final mockClient = PollingDlnaClient();
+    final controller = MusicController(dlnaClient: mockClient)
+      ..api = TicketAPI()
+      ..offline = false
+      ..activeDlnaDevice = pollingDevice
+      ..tracks = pollingTracks;
+    addTearDown(controller.dispose);
+    await controller.clearCache();
+    expect(controller.isCastingDlna, isFalse);
+    expect(mockClient.stopCalls, 1);
   });
 }

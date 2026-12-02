@@ -16,6 +16,9 @@ struct TrackSelection {
 
     func filtered(_ tracks: [Track], downloadedIDs: Set<String>) -> [Track] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if term.isEmpty && !favoritesOnly && !downloadsOnly {
+            return tracks
+        }
         return tracks.filter { track in
             guard !favoritesOnly || track.favorite,
                   !downloadsOnly || downloadedIDs.contains(track.id) else { return false }

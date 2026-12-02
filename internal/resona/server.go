@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,7 +86,9 @@ func NewServer(ctx context.Context, c Config) (*Server, error) {
 	return s, nil
 }
 
-func (s *Server) Close() error { return errors.Join(s.store.Close(), s.libraryRoot.Close()) }
+func (s *Server) Close() error {
+	return errors.Join(s.store.Close(), s.libraryRoot.Close(), s.logbook.Close())
+}
 
 func (s *Server) Schedule() {
 	s.plugins.Start()
@@ -253,6 +256,8 @@ func (s *Server) Handler() http.Handler {
 	}))
 	assets, _ := fs.Sub(web.Assets, "static")
 	files := http.FileServer(http.FS(assets))
+	v := root.Version()
+	staticETag := `"` + v.Version + `-` + strconv.Itoa(v.Build) + `"`
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			apiError(w, 404, "endpoint not found")
@@ -262,6 +267,12 @@ func (s *Server) Handler() http.Handler {
 			r.URL.Path != "/style.css" && r.URL.Path != "/icon.png" && r.URL.Path != "/lyrics.js" &&
 			r.URL.Path != "/playback.js" && r.URL.Path != "/plugins.js" && r.URL.Path != "/logs.js" && r.URL.Path != "/files.js" && r.URL.Path != "/cloud115.js" {
 			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("ETag", staticETag)
+		if match := r.Header.Get("If-None-Match"); match == staticETag || strings.Contains(match, staticETag) {
+			w.WriteHeader(http.StatusNotModified)
 			return
 		}
 		files.ServeHTTP(w, r)

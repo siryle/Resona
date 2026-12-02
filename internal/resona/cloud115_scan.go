@@ -150,9 +150,11 @@ func (c *Cloud115) scanSTRMs(ctx context.Context, job *Job) error {
 			disk := cloudSTRMTrack(item, st.Tracks[id], path, st.Cloud.Cookie == "" || !st.Cloud.Settings.Enabled)
 			st.Tracks[id] = disk
 			job.Imported++
-			job.Items = append(job.Items, JobItem{TrackID: id, Filename: filepath.Base(path),
-				Title: disk.Title, Artist: disk.Artist, Album: disk.Album, Duration: disk.Duration,
-				Source: "local", State: "imported", Message: "已读取本地 STRM，未访问 115"})
+			if len(job.Items) < 500 {
+				job.Items = append(job.Items, JobItem{TrackID: id, Filename: filepath.Base(path),
+					Title: disk.Title, Artist: disk.Artist, Album: disk.Album, Duration: disk.Duration,
+					Source: "local", State: "imported", Message: "已读取本地 STRM，未访问 115"})
+			}
 		}
 		job.Phase = fmt.Sprintf("已扫描 %d 个本地 STRM", job.Processed)
 		return nil

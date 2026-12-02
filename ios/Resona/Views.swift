@@ -50,15 +50,23 @@ struct LoginView: View {
 
 struct Artwork: View {
     @EnvironmentObject private var library: LibraryModel
+    @Environment(\.displayScale) private var displayScale
     let path: String?
     var radius: CGFloat = 12
     var fallback: String? = nil
     @State private var image: UIImage?
 
+    private var cacheKey: String? {
+        guard let path, !path.isEmpty else { return nil }
+        let pixelSize = max(64, Int((320 * displayScale).rounded(.up)))
+        return "\(library.session?.server.absoluteString ?? "offline")|\(path)|\(pixelSize)"
+    }
+
     var body: some View {
+        let displayed = image ?? cacheKey.flatMap { ArtworkCache.shared.cached(for: $0) }
         ZStack {
             LinearGradient(colors: [Theme.surfaceElevated, Theme.selected], startPoint: .topLeading, endPoint: .bottomTrailing)
-            if let image { Image(uiImage: image).resizable().scaledToFill() }
+            if let displayed { Image(uiImage: displayed).resizable().scaledToFill() }
             else if let fallback { Text(fallback).font(.title2).foregroundStyle(Theme.ink) }
             else {
                 GeometryReader { proxy in
@@ -70,20 +78,31 @@ struct Artwork: View {
         .aspectRatio(1, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: radius))
         .overlay(RoundedRectangle(cornerRadius: radius).stroke(Theme.borderSubtle, lineWidth: 0.75))
-        .task(id: "\(library.session?.server.absoluteString ?? "")\(library.session?.token ?? "")\(path ?? "")") {
+        .task(id: "\(cacheKey ?? "")|\(library.session?.token ?? "")") {
             image = nil
-            if let path, path.hasPrefix("/api/v1/tracks/"), let id = path.split(separator: "/").dropLast().last,
-               let cover = OfflineStore.shared.sidecar(String(id), name: "cover")
-                    ?? PlaybackCache.shared.store?.sidecar(String(id), name: "cover") {
-                image = UIImage(contentsOfFile: cover.path)
-                if image != nil { return }
+            guard let path, !path.isEmpty, let key = cacheKey else { return }
+            if let hit = ArtworkCache.shared.cached(for: key) {
+                image = hit
+                return
             }
-            guard let path, !path.isEmpty, let url = library.resource(path), let token = library.session?.token else { return }
-            var request = URLRequest(url: url)
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode == 200, !Task.isCancelled else { return }
-            image = UIImage(data: data)
+            var localURLs: [URL] = []
+            if path.hasPrefix("/api/v1/tracks/"), let id = path.split(separator: "/").dropLast().last {
+                let trackID = String(id)
+                if let url = OfflineStore.shared.sidecar(trackID, name: "cover") { localURLs.append(url) }
+                if let url = PlaybackCache.shared.store?.sidecar(trackID, name: "cover") { localURLs.append(url) }
+            }
+            let token = library.session?.token
+            let remoteURL = token == nil ? nil : library.resource(path)
+            let pixelSize = max(64, Int((320 * displayScale).rounded(.up)))
+            let loaded = await ArtworkCache.shared.load(
+                key: key,
+                localURLs: localURLs,
+                remoteURL: remoteURL,
+                token: token,
+                maxPixelSize: pixelSize
+            )
+            guard !Task.isCancelled else { return }
+            image = loaded
         }
     }
 }

@@ -260,10 +260,6 @@ func (c *Cloud115) raw(ctx context.Context, method, endpoint string, form url.Va
 
 var errCloudAuth = errors.New("115 登录已失效或需要验证，请重新扫码登录")
 
-func (c *Cloud115) request(ctx context.Context, method, path string, form url.Values, ua string, out any) error {
-	return c.requestAt(ctx, c.apiURL, method, path, form, ua, out)
-}
-
 func (c *Cloud115) requestAt(ctx context.Context, base, method, path string, form url.Values, ua string, out any) error {
 	cookie, err := c.exchange(ctx, base, method, path, form, ua, out)
 	if errors.Is(err, errCloudAuth) && cookie != "" {
@@ -394,6 +390,9 @@ func (c *Cloud115) withLinkCache(ctx context.Context, fn func() error) error {
 }
 
 func (c *Cloud115) downloadURL(ctx context.Context, file RemoteFile, ua string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	key := file.Account + "\x00" + file.PickCode + "\x00" + file.SHA1 + "\x00" + ua
 	var settings CloudState
 	var paths []string
@@ -425,46 +424,49 @@ func (c *Cloud115) downloadURL(ctx context.Context, file RemoteFile, ua string) 
 	if err != nil || cached != "" {
 		return cached, err
 	}
-	if !leader {
-		select {
-		case <-flight.done:
-			return flight.url, flight.err
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-	}
-	var link, used string
-	var previous error
-	for _, path := range paths {
-		link, err = c.fetchDownloadURL(ctx, file, ua, path)
-		if err == nil {
-			used = path
-			break
-		}
-		if previous != nil {
-			if errors.Is(err, errCloudAuth) || ctx.Err() != nil {
-				break
+	if leader {
+		go func() {
+			fetchCtx, cancel := context.WithTimeout(c.server.ctx, 45*time.Second)
+			defer cancel()
+			var link, used string
+			var fetchErr, previous error
+			for _, path := range paths {
+				link, fetchErr = c.fetchDownloadURL(fetchCtx, file, ua, path)
+				if fetchErr == nil {
+					used = path
+					break
+				}
+				if previous != nil {
+					if errors.Is(fetchErr, errCloudAuth) || fetchCtx.Err() != nil {
+						break
+					}
+					cause := errors.Join(previous, fetchErr)
+					if cloudRestricted(cause) {
+						fetchErr = &cloudDownloadError{cause: cause, http: settings.Settings.DownloadHTTP}
+					} else {
+						fetchErr = cause
+					}
+					break
+				}
+				var rejection *cloudHTTPError
+				if !errors.Is(fetchErr, errCloudCookieLink) && (!errors.As(fetchErr, &rejection) || rejection.Status != http.StatusMethodNotAllowed) {
+					break
+				}
+				previous = fetchErr
 			}
-			cause := errors.Join(previous, err)
-			if cloudRestricted(cause) {
-				err = &cloudDownloadError{cause: cause, http: settings.Settings.DownloadHTTP}
-			} else {
-				err = cause
+			var expires time.Time
+			if fetchErr == nil {
+				expires, fetchErr = cloudLinkExpiry(link)
 			}
-			break
-		}
-		var rejection *cloudHTTPError
-		if !errors.Is(err, errCloudCookieLink) && (!errors.As(err, &rejection) || rejection.Status != http.StatusMethodNotAllowed) {
-			break
-		}
-		previous = err
+			c.finishFetch(key, flight, link, used, expires, fetchErr)
+		}()
 	}
-	var expires time.Time
-	if err == nil {
-		expires, err = cloudLinkExpiry(link)
+	select {
+	case <-flight.done:
+		return flight.url, flight.err
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
-	c.finishFetch(key, flight, link, used, expires, err)
-	return flight.url, flight.err
 }
 
 func (c *Cloud115) finishFetch(key string, flight *cloudFetch, link, used string, expires time.Time, err error) {

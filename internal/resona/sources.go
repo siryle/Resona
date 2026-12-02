@@ -258,16 +258,26 @@ func newCatalog() *Catalog {
 }
 
 func (c *Catalog) get(ctx context.Context, source, endpoint string, query url.Values, body url.Values, out any) error {
+	var wait time.Duration
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.next == nil {
 		c.next = map[string]time.Time{}
 	}
-	if delay := time.Until(c.next[source]); delay > 0 {
-		if delay > time.Second {
-			return errLyricsBusy
-		}
-		timer := time.NewTimer(delay)
+	now := time.Now()
+	slot := c.next[source]
+	if delay := slot.Sub(now); delay > time.Second {
+		c.mu.Unlock()
+		return errLyricsBusy
+	} else if delay > 0 {
+		wait = delay
+		c.next[source] = slot.Add(500 * time.Millisecond)
+	} else {
+		c.next[source] = now.Add(500 * time.Millisecond)
+	}
+	replacement := c.Endpoints[endpoint]
+	c.mu.Unlock()
+	if wait > 0 {
+		timer := time.NewTimer(wait)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
@@ -275,7 +285,7 @@ func (c *Catalog) get(ctx context.Context, source, endpoint string, query url.Va
 		case <-timer.C:
 		}
 	}
-	if replacement := c.Endpoints[endpoint]; replacement != "" {
+	if replacement != "" {
 		endpoint = replacement
 	}
 	method := http.MethodGet
@@ -305,11 +315,11 @@ func (c *Catalog) get(ctx context.Context, source, endpoint string, query url.Va
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
 	resp, err := c.Client.Do(req)
-	defer func() {
-		if time.Until(c.next[source]) < 500*time.Millisecond {
-			c.next[source] = time.Now().Add(500 * time.Millisecond)
-		}
-	}()
+	c.mu.Lock()
+	if time.Until(c.next[source]) < 500*time.Millisecond {
+		c.next[source] = time.Now().Add(500 * time.Millisecond)
+	}
+	c.mu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -321,7 +331,9 @@ func (c *Catalog) get(ctx context.Context, source, endpoint string, query url.Va
 		} else if date, err := http.ParseTime(resp.Header.Get("Retry-After")); err == nil && date.After(time.Now()) {
 			delay = time.Until(date)
 		}
+		c.mu.Lock()
 		c.next[source] = time.Now().Add(delay + time.Second)
+		c.mu.Unlock()
 		return errLyricsBusy
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -541,7 +553,7 @@ func (s *Scanner) searchTrackCandidates(ctx context.Context, source string, trac
 	var failures []error
 	attempts := 0
 	for _, id := range s.store.SourceSettings().metadataOrder() {
-		if source == "smart_tag" && id == "smart_tag" {
+		if (source == "smart_tag" || source == "auto") && id == "smart_tag" {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -633,6 +645,9 @@ func (s *Scanner) enrich(ctx context.Context, t *Track, source string) error {
 	var failures []error
 	var best *MetadataCandidate
 	for _, id := range ids {
+		if source == "auto" && id == "smart_tag" {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}

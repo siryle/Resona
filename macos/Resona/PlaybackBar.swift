@@ -187,17 +187,28 @@ struct DesktopPlaybackBar: View {
 
     private var canSeek: Bool { player.current != nil && player.duration > 0 }
 
+    @State private var dragFraction: Double? = nil
+
     private var progress: some View {
         GeometryReader { geometry in
+            let fraction = dragFraction ?? min(1, max(0, player.position / max(1, player.duration)))
             ZStack(alignment: .leading) {
                 Theme.border
-                Theme.accent.frame(width: geometry.size.width * min(1, max(0, player.position / max(1, player.duration))))
+                Theme.accent.frame(width: geometry.size.width * fraction)
             }
             .overlay {
                 Color.clear.frame(height: 16).contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                        player.seek(min(1, max(0, value.location.x / max(1, geometry.size.width))) * player.duration)
-                    })
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                dragFraction = min(1, max(0, value.location.x / max(1, geometry.size.width)))
+                            }
+                            .onEnded { value in
+                                let target = min(1, max(0, value.location.x / max(1, geometry.size.width)))
+                                dragFraction = nil
+                                player.seek(target * player.duration)
+                            }
+                    )
             }
         }.frame(height: 3)
             .disabled(!canSeek).allowsHitTesting(canSeek)

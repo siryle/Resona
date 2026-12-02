@@ -202,6 +202,7 @@ struct OfflineTests {
                restoredEngine.currentTime().seconds >= 4 && abs(restoredEngine.rate - 1.4) < 0.01,
                restoredPlayer.error ?? "Restored song did not resume from saved progress at restored playback rate")
         restoredPlayer.pause()
+        PlayerModel.flushPlaybackState()
         let snapshotData = try Data(contentsOf: root.appendingPathComponent("playback.json"))
         var legacyObject = try JSONSerialization.jsonObject(with: snapshotData) as! [String: Any]
         legacyObject.removeValue(forKey: "playbackRate")
@@ -218,6 +219,7 @@ struct OfflineTests {
         let snapshot = try Data(contentsOf: root.appendingPathComponent("playback.json"))
         assert(!String(decoding: snapshot, as: UTF8.self).contains("test-session"), "Playback snapshot stored credentials")
         restoredPlayer.stop()
+        PlayerModel.flushPlaybackState()
         let stoppedPlayer = PlayerModel(downloads: store, cache: cache)
         stoppedPlayer.restorePlayback(session: nil)
         assert(stoppedPlayer.current == nil && stoppedPlayer.queue.isEmpty, "Restart resurrected stopped playback")
@@ -547,6 +549,60 @@ struct OfflineTests {
         try await controlPost("__slow_download")
         assert(!scopeOk && batchStore.audio(secondTrack) == nil,
                "Switching libraryScope mid-batch must abort remaining downloads")
+
+        let staleRoot = root.appendingPathComponent("stale-sweep")
+        try FileManager.default.createDirectory(at: staleRoot.appendingPathComponent(".download-leftover"), withIntermediateDirectories: true)
+        let sweptStore = OfflineStore(root: staleRoot)
+        let leftEntries = try FileManager.default.contentsOfDirectory(atPath: sweptStore.root.path)
+        assert(!leftEntries.contains(".download-leftover"), "OfflineStore(root:) must sweep stale .download-* staging directories")
+
+        let mediaData = try Data(contentsOf: media)
+        let mediaHash = SHA256.hash(data: mediaData).map { String(format: "%02x", $0) }.joined()
+        let lruRoot = root.appendingPathComponent("lru-playback-cache")
+        let lruLimit = Int64(mediaData.count * 2 + 4096)
+        let lruCache = PlaybackCache(root: lruRoot, maxBytes: lruLimit)
+        lruCache.activate(batchLib.session!)
+        let tOld = Track(id: String(repeating: "1", count: 64), title: "Old", artist: "Resona", albumArtist: "Resona",
+                         album: "LRU", year: "2026", number: 1, disc: 1, duration: 12, format: "mp3",
+                         bitrate: 128000, sampleRate: 44100, artwork: nil, favorite: false, library: "local",
+                         hashAlgorithm: "sha256", contentHash: mediaHash)
+        let tMid = Track(id: String(repeating: "2", count: 64), title: "Mid", artist: "Resona", albumArtist: "Resona",
+                         album: "LRU", year: "2026", number: 1, disc: 1, duration: 12, format: "mp3",
+                         bitrate: 128000, sampleRate: 44100, artwork: nil, favorite: false, library: "local",
+                         hashAlgorithm: "sha256", contentHash: mediaHash)
+        let firstNoArt = Track(id: firstTrack.id, title: firstTrack.title, artist: firstTrack.artist,
+                               albumArtist: firstTrack.albumArtist, album: firstTrack.album, year: firstTrack.year,
+                               number: firstTrack.number, disc: firstTrack.disc, duration: firstTrack.duration,
+                               format: firstTrack.format, bitrate: firstTrack.bitrate, sampleRate: firstTrack.sampleRate,
+                               artwork: nil, favorite: firstTrack.favorite, library: firstTrack.library,
+                               hashAlgorithm: firstTrack.hashAlgorithm, contentHash: firstTrack.contentHash)
+        try lruCache.store!.save(tOld, temporary: media, cover: nil, lyrics: nil)
+        try lruCache.store!.save(tMid, temporary: media, cover: nil, lyrics: nil)
+        let oldTime = Date().addingTimeInterval(-120)
+        let midTime = Date().addingTimeInterval(-60)
+        for (id, date) in [(tOld.id, oldTime), (tMid.id, midTime)] {
+            let dir = lruCache.store!.root.appendingPathComponent(id)
+            if let children = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for file in children {
+                    try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+                }
+            }
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: dir.path)
+        }
+        assert(lruCache.audio(tOld) != nil, "Touching tOld via audio() should update its LRU timestamp")
+        lruCache.start(firstNoArt, session: batchLib.session!)
+        for _ in 0..<80 {
+            if lruCache.audio(firstNoArt) != nil && lruCache.audio(tMid) == nil { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        assert(lruCache.audio(firstNoArt) != nil, "Current track must remain in cache after LRU eviction")
+        assert(lruCache.audio(tOld) != nil, "Recently accessed tOld must survive LRU eviction")
+        assert(lruCache.audio(tMid) == nil, "Least recently used tMid must be evicted when exceeding maxBytes")
+
+        var fastSelect = TrackSelection()
+        assert(fastSelect.filtered([firstTrack, secondTrack], downloadedIDs: []).count == 2)
+        fastSelect.query = "  "
+        assert(fastSelect.filtered([firstTrack, secondTrack], downloadedIDs: []).count == 2)
 
         print("PASS: iOS multi-select TrackSelection helpers, batch download, batch favorite, offline batch delete, cancellation and guard rails")
     }

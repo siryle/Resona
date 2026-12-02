@@ -4,8 +4,8 @@ const state = {
   view: "overview",
   library: "local",
   tracks: [],
-  albums: [],
   queue: [],
+  queueLimit: 200,
   selecting: false,
   selected: new Map(),
   bulkBusy: false,
@@ -14,11 +14,11 @@ const state = {
   playbackRate: readPlaybackRate(),
   current: null,
   linkRetried: false,
+  playbackReady: false,
   playbackPosition: 0,
   playbackRequested: false,
   playbackRequest: 0,
   playbackChecking: 0,
-  offset: 0,
   total: 0,
   filter: {},
   request: 0,
@@ -135,23 +135,52 @@ function showLogin() {
     dialog.close();
   state.user = false;
   lastSessionRenew = 0;
+  clearTimeout(searchTimer);
+  clearTimeout(pollTimer);
+  pollTimer = null;
   state.jobsRequest++;
   state.jobId = null;
   state.jobRequest++;
   state.jobs = [];
   state.selectedJobs.clear();
   state.request++;
+  state.tracks = [];
   state.current = null;
   state.queue = [];
+  state.playbackReady = false;
   renderPlaybackControls();
   audio.pause();
   audio.removeAttribute("src");
   audio.load();
+  if ("mediaSession" in navigator) {
+    try {
+      navigator.mediaSession.metadata = null;
+      navigator.mediaSession.playbackState = "none";
+    } catch {
+      /* Ignore restricted MediaSession implementations. */
+    }
+  }
+  for (const id of [
+    "logs-list",
+    "plugin-cards",
+    "cloud-items",
+    "settings-list",
+    "track-list",
+    "job-warnings",
+    "job-files",
+    "all-albums",
+    "recent-albums",
+    "artists",
+    "queue-list",
+    "job-detail-summary",
+    "job-detail-actions",
+  ]) {
+    $(id)?.replaceChildren();
+  }
   $("player-bar").hidden = true;
   document.body.classList.remove("has-player");
   $("app").hidden = true;
   $("login-view").hidden = false;
-  clearInterval(pollTimer);
   runtimeLogs.stop();
   fileManager.reset();
   cloud115.stop();
@@ -185,6 +214,27 @@ function authMode(status) {
     : "进入音乐空间 ↗";
   $("login-button").disabled = false;
 }
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  if (!state.user) return;
+  pollTimer = setTimeout(async () => {
+    if (!state.user) return;
+    if (!document.hidden) {
+      await renewSessionIfNeeded();
+      if (!state.user) return;
+      await Promise.allSettled([
+        loadSystem(),
+        loadJobs(),
+        state.view === "plugins" ? loadPlugins() : Promise.resolve(),
+        state.view === "files" ? fileManager.connection() : Promise.resolve(),
+        state.view === "overview" || state.view === "albums"
+          ? loadAlbums()
+          : Promise.resolve(),
+      ]);
+    }
+    schedulePoll();
+  }, 10000);
+}
 async function enter() {
   state.user = true;
   lastSessionRenew = Date.now();
@@ -193,22 +243,20 @@ async function enter() {
   $("password").value = "";
   $("confirm-password").value = "";
   $("setup-code").value = "";
-  await Promise.all([loadSystem(), loadAlbums(), loadJobs(), loadSources()]);
-  clearInterval(pollTimer);
-  pollTimer = setInterval(() => {
-    if (!document.hidden && state.user) {
-      renewSessionIfNeeded();
-      Promise.all([
-        loadSystem(),
-        loadJobs(),
-        state.view === "plugins" ? loadPlugins() : Promise.resolve(),
-        state.view === "files" ? fileManager.connection() : Promise.resolve(),
-        state.view === "overview" || state.view === "albums"
-          ? loadAlbums()
-          : Promise.resolve(),
-      ]).catch((e) => toast(e.message));
+  const results = await Promise.allSettled([
+    navigate("overview"),
+    loadSystem(),
+    loadJobs(),
+    loadSources(),
+  ]);
+  if (!state.user) return;
+  for (const result of results) {
+    if (result.status === "rejected" && result.reason?.message) {
+      toast(result.reason.message);
+      break;
     }
-  }, 10000);
+  }
+  schedulePoll();
 }
 $("login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -641,11 +689,11 @@ async function loadAlbums() {
   const scope = state.library;
   const data = await api("/albums?library=" + state.library);
   if (!state.user || scope !== state.library) return;
-  state.albums = data.items;
-  for (const [id, albums] of [
-    ["recent-albums", data.items.slice(0, 5)],
-    ["all-albums", data.items],
-  ]) {
+  const targets = [["recent-albums", data.items.slice(0, 5)]];
+  if (state.view === "albums") {
+    targets.push(["all-albums", data.items]);
+  }
+  for (const [id, albums] of targets) {
     const container = $(id);
     container.replaceChildren();
     if (!albums.length)
@@ -1505,8 +1553,26 @@ function renderJobDetail(job) {
   }
   if (!job.errors?.length)
     warnings.append(el("p", "muted", "本次任务没有提示。"));
-  for (const [index, item] of (job.items || []).entries())
-    files.append(jobEntry(item, `${job.id}-file-${index}`));
+  const items = job.items || [];
+  let rendered = 0;
+  const batchSize = 200;
+  const appendBatch = () => {
+    const existingMore = $("job-files-more");
+    if (existingMore) existingMore.remove();
+    const limit = Math.min(items.length, rendered + batchSize);
+    for (let i = rendered; i < limit; i++) {
+      files.append(jobEntry(items[i], `${job.id}-file-${i}`));
+    }
+    rendered = limit;
+    if (rendered < items.length) {
+      const more = el("button", "ghost-button", `加载更多明细（剩余 ${items.length - rendered} 项）`);
+      more.id = "job-files-more";
+      more.type = "button";
+      more.addEventListener("click", appendBatch);
+      files.append(more);
+    }
+  };
+  if (items.length) appendBatch();
   if (!job.items?.length)
     files.append(
       el("p", "muted", "暂无文件明细；旧版任务可能未记录逐文件信息。"),
@@ -1643,7 +1709,8 @@ async function loadJobs() {
     list.append(card);
   }
   renderJobSelection();
-  if (state.view === "job") await loadJobDetail();
+  const activeJob = data.items.find((item) => item.id === state.jobId);
+  if (state.view === "job" && activeJob?.state === "running") await loadJobDetail();
   if (focused)
     [...document.querySelectorAll("[data-action-key]")]
       .find(
@@ -1708,10 +1775,12 @@ function playTrackLocally(track, queue, autoplay = true, startPosition = 0) {
 function play(track, queue, autoplay = true, startPosition = 0) {
   const request = ++state.playbackRequest;
   state.linkRetried = false;
+  state.playbackReady = false;
   state.playbackRequested = autoplay;
   state.playbackPosition = startPosition;
   state.current = track;
   state.queue = [...queue];
+  state.queueLimit = 200;
   renderPlaybackControls();
   renderQueue();
   $("player-title").textContent = track.title;
@@ -1920,8 +1989,11 @@ function renderPlayerFavorite() {
   $("player-favorite").title = label;
 }
 function renderPlayerProgress() {
-  const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
-  const position = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+  const fallbackDuration = Number.isFinite(state.current?.duration) ? state.current.duration : 0;
+  const duration = state.playbackReady && Number.isFinite(audio.duration) ? audio.duration : fallbackDuration;
+  const position = state.playbackReady && Number.isFinite(audio.currentTime)
+    ? audio.currentTime
+    : state.playbackPosition || 0;
   const progress = duration > 0 ? Math.min(1000, position / duration * 1000) : 0;
   $("seek").disabled = duration <= 0;
   $("seek").value = String(progress);
@@ -2044,7 +2116,7 @@ function updateMediaSession() {
     ) {
       navigator.mediaSession.setPositionState({
         duration,
-        playbackRate: audio.paused ? 0 : state.playbackRate || 1,
+        playbackRate: state.playbackRate || 1,
         position: Math.max(0, Math.min(position, duration)),
       });
     }
@@ -2125,6 +2197,14 @@ function renderPlaybackControls() {
   }
   renderSpeedControls();
 }
+$("queue-list").addEventListener("click", (event) => {
+  const btn = event.target.closest("button.queue-item");
+  if (!btn) return;
+  const idx = Number(btn.dataset.queueIndex);
+  if (Number.isInteger(idx) && idx >= 0 && idx < state.queue.length) {
+    play(state.queue[idx], state.queue);
+  }
+});
 function renderQueue() {
   $("queue-count").textContent =
     `共 ${state.queue.length} 首 · 点击歌曲切换播放`;
@@ -2133,9 +2213,30 @@ function renderQueue() {
   const scroll = list.scrollTop;
   const focused = document.activeElement?.dataset.queueId;
   list.replaceChildren();
-  state.queue.forEach((track, index) => {
+  const limit = Math.max(200, state.queueLimit || 200);
+  const currentIdx = state.queue.findIndex((t) => t.id === state.current?.id);
+  const half = Math.floor(limit / 2);
+  let start = 0;
+  let end = state.queue.length;
+  if (state.queue.length > limit) {
+    start = currentIdx >= 0 ? Math.max(0, currentIdx - half) : 0;
+    end = Math.min(state.queue.length, start + limit);
+    start = Math.max(0, end - limit);
+  }
+  if (start > 0) {
+    const prevBtn = el("button", "ghost-button", `加载前面 ${start} 首`);
+    prevBtn.type = "button";
+    prevBtn.addEventListener("click", () => {
+      state.queueLimit = limit + 200;
+      renderQueue();
+    });
+    list.append(prevBtn);
+  }
+  for (let index = start; index < end; index++) {
+    const track = state.queue[index];
     const row = el("button", "queue-item");
     row.dataset.queueId = track.id;
+    row.dataset.queueIndex = String(index);
     row.setAttribute("aria-label", `播放 ${track.title} · ${track.artist}`);
     if (track.id === state.current?.id)
       row.setAttribute("aria-current", "true");
@@ -2149,9 +2250,17 @@ function renderQueue() {
       copy,
       el("span", "track-time", time(track.duration)),
     );
-    row.addEventListener("click", () => play(track, state.queue));
     list.append(row);
-  });
+  }
+  if (end < state.queue.length) {
+    const moreBtn = el("button", "ghost-button", `显示更多（剩余 ${state.queue.length - end} 首）`);
+    moreBtn.type = "button";
+    moreBtn.addEventListener("click", () => {
+      state.queueLimit = limit + 200;
+      renderQueue();
+    });
+    list.append(moreBtn);
+  }
   list.scrollTop = scroll;
   if (focused)
     [...list.children]
@@ -2369,6 +2478,10 @@ document.addEventListener("pointerdown", (event) => {
 renderSpeedControls();
 
 $("play-pause").addEventListener("click", () => {
+  if (audio.error && state.current) {
+    play(state.current, state.queue, true, state.playbackPosition);
+    return;
+  }
   if (audio.paused) audio.play().catch((e) => toast(e.message));
   else audio.pause();
 });
@@ -2420,6 +2533,11 @@ audio.addEventListener("pause", () => {
 });
 audio.addEventListener("ended", updateArtworkRotation);
 audio.addEventListener("error", updateArtworkRotation);
+audio.addEventListener("loadedmetadata", () => {
+  state.playbackReady = true;
+  renderPlayerProgress();
+  updateMediaSession();
+});
 audio.addEventListener("durationchange", () => {
   renderPlayerProgress();
   updateMediaSession();
@@ -2439,26 +2557,42 @@ if ("mediaSession" in navigator) {
     } catch {}
   };
   safeSetHandler("play", () => {
+    if (!state.user || !state.current) return;
+    if (audio.error) {
+      play(state.current, state.queue, true, state.playbackPosition);
+      return;
+    }
     audio.play().catch((e) => toast(e.message));
   });
   safeSetHandler("pause", () => {
+    if (!state.user || !state.current) return;
     audio.pause();
   });
   safeSetHandler("stop", () => {
+    if (!state.user || !state.current) return;
     audio.pause();
   });
-  safeSetHandler("previoustrack", () => skip(-1));
-  safeSetHandler("nexttrack", () => skip(1));
+  safeSetHandler("previoustrack", () => {
+    if (!state.user || !state.current) return;
+    skip(-1);
+  });
+  safeSetHandler("nexttrack", () => {
+    if (!state.user || !state.current) return;
+    skip(1);
+  });
   safeSetHandler("seekto", (details) => {
+    if (!state.user || !state.current) return;
     if (details && Number.isFinite(details.seekTime)) {
       audio.currentTime = details.seekTime;
     }
   });
   safeSetHandler("seekbackward", (details) => {
+    if (!state.user || !state.current) return;
     const offset = details?.seekOffset || 10;
     audio.currentTime = Math.max(0, audio.currentTime - offset);
   });
   safeSetHandler("seekforward", (details) => {
+    if (!state.user || !state.current) return;
     const offset = details?.seekOffset || 10;
     const dur = audio.duration;
     const target = Number.isFinite(dur) && dur > 0 ? Math.min(dur, audio.currentTime + offset) : audio.currentTime + offset;
@@ -2536,14 +2670,17 @@ async function bootstrap() {
   try {
     const status = await api("/auth/status");
     authMode(status);
-    if (status.initialized) {
-      try {
-        await api("/auth/session");
-        await enter();
-      } catch {
-        showLogin();
-      }
-    } else showLogin();
+    if (!status.initialized) {
+      showLogin();
+      return;
+    }
+    try {
+      await api("/auth/session");
+    } catch {
+      showLogin();
+      return;
+    }
+    await enter();
   } catch (e) {
     $("login-error").textContent = "无法连接服务器，请刷新页面重试。";
     $("login-button").textContent = "连接失败";

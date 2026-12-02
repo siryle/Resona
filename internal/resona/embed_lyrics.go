@@ -129,14 +129,29 @@ func (s *Scanner) embedTrackLyrics(ctx context.Context, id string, replace bool)
 	staged := out.Name()
 	out.Close()
 	defer os.Remove(staged)
+	ext := strings.ToLower(filepath.Ext(path))
+	isOgg := ext == ".ogg" || ext == ".opus"
+	aliasKeys := probeLyricsAliasKeys(ctx, path)
 	args := []string{"-v", "error", "-nostdin", "-y", "-i", path, "-f", "ffmetadata", "-i", tags.Name()}
-	if strings.EqualFold(filepath.Ext(path), ".mp3") {
+	if ext == ".mp3" {
 		// MP3 accepts one audio stream and cover pictures, not arbitrary extra streams.
 		args = append(args, "-map", "0:a:0", "-map", "0:v?", "-c", "copy", "-id3v2_version", "3")
 	} else {
 		args = append(args, "-map", "0", "-c", "copy")
 	}
-	args = append(args, "-map_metadata", "1", "-map_metadata", "0", staged)
+	if isOgg {
+		// Ogg/Opus store Vorbis comments on the audio stream rather than container tags.
+		args = append(args, "-map_metadata", "0", "-map_metadata:s:a:0", "1", "-map_metadata:s:a:0", "0:s:a:0")
+		for _, alias := range aliasKeys {
+			args = append(args, "-metadata:s:a:0", alias+"=")
+		}
+	} else {
+		args = append(args, "-map_metadata", "1", "-map_metadata", "0")
+		for _, alias := range aliasKeys {
+			args = append(args, "-metadata", alias+"=")
+		}
+	}
+	args = append(args, staged)
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	if _, err := cmd.Output(); err != nil {
 		var exit *exec.ExitError
@@ -198,13 +213,9 @@ func (s *Scanner) embedTrackLyrics(ctx context.Context, id string, replace bool)
 			os.Remove(backup)
 		}
 	}()
-	err = s.store.updateWithRollback(func(st *libraryState) error {
-		current, ok := st.Tracks[id]
-		if !ok || current.File != t.Path || metadataOf(current.Track) != metadataOf(before.Track) || current.Lyrics != before.Lyrics {
-			return errTrackChanged
-		}
-		if _, ok := st.Tracks[newID]; ok {
-			return errTrackChanged
+	err = s.store.replaceTrackID(id, newID, func(current DiskTrack) (DiskTrack, error) {
+		if current.File != t.Path || metadataOf(current.Track) != metadataOf(before.Track) || current.Lyrics != before.Lyrics {
+			return DiskTrack{}, errTrackChanged
 		}
 		current.ID, current.Size = newID, size
 		current.EmbeddedLyrics, current.EmbeddedChecked = lyrics, true
@@ -217,7 +228,7 @@ func (s *Scanner) embedTrackLyrics(ctx context.Context, id string, replace bool)
 			} else {
 				if err := os.Link(old, art); err != nil {
 					if !errors.Is(err, os.ErrExist) {
-						return err
+						return DiskTrack{}, err
 					}
 				} else {
 					createdArtwork = art
@@ -225,22 +236,11 @@ func (s *Scanner) embedTrackLyrics(ctx context.Context, id string, replace bool)
 				current.Artwork = "/api/v1/tracks/" + newID + "/cover"
 			}
 		}
-		delete(st.Tracks, id)
-		st.Tracks[newID] = current
-		for i, job := range st.Jobs {
-			items := append([]JobItem{}, job.Items...)
-			for k := range items {
-				if items[k].TrackID == id {
-					items[k].TrackID = newID
-				}
-			}
-			st.Jobs[i].Items = items
-		}
 		if err := os.Rename(staged, path); err != nil {
-			return err
+			return DiskTrack{}, err
 		}
 		replaced = true
-		return nil
+		return current, nil
 	}, func() error {
 		if createdArtwork != "" {
 			os.Remove(createdArtwork)

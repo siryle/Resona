@@ -117,7 +117,7 @@ enum PlaybackMode: String, Codable, CaseIterable {
     }
 }
 
-private struct PlaybackState: Codable {
+private struct PlaybackState: Codable, Sendable {
     let server: URL?
     let username: String?
     let current: Track?
@@ -234,6 +234,7 @@ final class PlayerModel: NSObject, ObservableObject {
     private let downloads: OfflineStore
     private let cache: PlaybackCache
     private let stateURL: URL
+    private static let stateWriteQueue = DispatchQueue(label: "app.resona.playback-state", qos: .utility)
     private var restored = false
     private var restoring = false
     private var savedPosition: Double = 0
@@ -422,9 +423,14 @@ final class PlayerModel: NSObject, ObservableObject {
         setPlaybackRate(Float(currentTenths + tenths) / 10)
     }
 
+    static func flushPlaybackState() {
+        stateWriteQueue.sync {}
+    }
+
     func restorePlayback(session: Session?) {
         guard !restored else { return }
         restored = true
+        Self.flushPlaybackState()
         guard current == nil,
               let data = try? Data(contentsOf: stateURL),
               let state = try? JSONDecoder().decode(PlaybackState.self, from: data),
@@ -456,12 +462,18 @@ final class PlayerModel: NSObject, ObservableObject {
         let state = PlaybackState(server: session?.server, username: session?.username,
                                   current: current, queue: queue, position: position, mode: mode,
                                   volume: volume, playbackRate: playbackRate)
-        do {
-            try FileManager.default.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(state).write(to: stateURL, options: .atomic)
-            savedPosition = position
-        } catch {
-            self.error = "无法保存播放状态：\(error.localizedDescription)"
+        let url = stateURL
+        savedPosition = position
+        Self.stateWriteQueue.async { [weak self] in
+            do {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(state).write(to: url, options: .atomic)
+            } catch {
+                let message = "无法保存播放状态：\(error.localizedDescription)"
+                Task { @MainActor [weak self] in
+                    self?.error = message
+                }
+            }
         }
     }
 
@@ -1375,18 +1387,6 @@ final class PlayerModel: NSObject, ObservableObject {
     }
 
     #if os(macOS)
-    func openBluetoothSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    func openSoundSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
     private static func enumerateCoreAudioOutputs() -> [AudioOutputDevice] {
         var defaultDevice = AudioObjectID(kAudioObjectUnknown)
         var defaultAddress = AudioObjectPropertyAddress(

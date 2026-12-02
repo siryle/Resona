@@ -160,9 +160,9 @@ class WindowsDesktop extends ChangeNotifier {
       case 'toggle':
         if (c.current != null && !c.opening) await c.toggle();
       case 'play':
-        if (c.current != null && !c.opening && !c.playing) await c.toggle();
+        await c.resumePlayback();
       case 'pause':
-        if (c.current != null && !c.opening && c.playing) await c.toggle();
+        await c.pausePlayback();
       case 'stop':
         await c.stopPlayback();
       case 'previous':

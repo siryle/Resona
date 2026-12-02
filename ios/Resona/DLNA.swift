@@ -68,16 +68,72 @@ private final class UPnPXML: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName: String?) { _ = stack.popLast() }
 }
 
+private final class DLNABlockingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 final class DLNAClient {
     static let transportService = "urn:schemas-upnp-org:service:AVTransport:1"
     static let rendererType = "urn:schemas-upnp-org:device:MediaRenderer:1"
     static let features = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 
+    private let dlnaDelegate = DLNABlockingDelegate()
+    private lazy var dlnaSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        return URLSession(configuration: config, delegate: dlnaDelegate, delegateQueue: nil)
+    }()
+
+    static func isAllowedHost(_ host: String) -> Bool {
+        let trimmed = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !trimmed.isEmpty else { return false }
+        let clean = trimmed.split(separator: "%", maxSplits: 1).first.map(String.init) ?? trimmed
+        var v4 = in_addr()
+        if inet_pton(AF_INET, clean, &v4) == 1 {
+            let ip = UInt32(bigEndian: v4.s_addr)
+            if (ip >> 24) == 0 || (ip >> 28) == 0xE { return false }
+            if ip == 0xA9FEA9FE || ip == 0xA9FEAA02 { return false } // 169.254.169.254, 169.254.170.2
+            if (ip >> 24) == 127 || (ip >> 24) == 10 || (ip >> 20) == (172 << 4 | 1) ||
+               (ip >> 16) == 0xC0A8 || (ip >> 16) == 0xA9FE {
+                return true
+            }
+            return false
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, clean, &v6) == 1 {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            if bytes.allSatisfy({ $0 == 0 }) || bytes[0] == 0xFF { return false }
+            if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+                let mapped = "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15])"
+                return isAllowedHost(mapped)
+            }
+            var imds = in6_addr()
+            if inet_pton(AF_INET6, "fd00:ec2::254", &imds) == 1 &&
+               withUnsafeBytes(of: imds, { Array($0) }) == bytes {
+                return false
+            }
+            if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return true }
+            if (bytes[0] & 0xFE) == 0xFC { return true }
+            if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true }
+            return false
+        }
+        return true
+    }
+
     static func httpURL(_ raw: String, relativeTo base: URL? = nil) throws -> URL {
         guard let url = URL(string: raw, relativeTo: base)?.absoluteURL,
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
-              url.host != nil, url.user == nil, url.password == nil, url.fragment == nil else {
+              let host = url.host, url.user == nil, url.password == nil, url.fragment == nil else {
             throw APIError.message("请输入有效的 http 或 https 设备描述地址")
+        }
+        guard isAllowedHost(host) else {
+            throw APIError.message("仅允许访问局域网内的 DLNA 设备地址")
         }
         return url
     }
@@ -97,30 +153,45 @@ final class DLNAClient {
 
     static func parseDevice(_ data: Data, location: URL) throws -> DLNADevice {
         let root = try UPnPXML.parse(data)
+        let locHost = location.host?.lowercased() ?? ""
         let rawBase = root.value("URLBase")
         let base = rawBase.isEmpty ? location : try httpURL(rawBase, relativeTo: location)
+        guard !locHost.isEmpty, base.host?.lowercased() == locHost else {
+            throw APIError.message("DLNA 设备描述地址与设备来源不一致")
+        }
         for device in root.descendants("device") {
             let services = device.child("serviceList")?.children ?? []
             guard let transport = services.first(where: { $0.value("serviceType").hasPrefix("urn:schemas-upnp-org:service:AVTransport:") }),
                   !transport.value("controlURL").isEmpty else { continue }
+            let transportURL = try httpURL(transport.value("controlURL"), relativeTo: base)
+            guard transportURL.host?.lowercased() == locHost else {
+                throw APIError.message("DLNA 控制地址与设备来源不一致")
+            }
             let rendering = services.first { $0.value("serviceType").hasPrefix("urn:schemas-upnp-org:service:RenderingControl:") }
+            let renderingURL = try rendering.flatMap { element -> URL? in
+                let path = element.value("controlURL")
+                guard !path.isEmpty else { return nil }
+                let resolved = try httpURL(path, relativeTo: base)
+                guard resolved.host?.lowercased() == locHost else {
+                    throw APIError.message("DLNA 音量控制地址与设备来源不一致")
+                }
+                return resolved
+            }
             let name = device.value("friendlyName")
             let udn = device.value("UDN")
             return DLNADevice(id: udn.isEmpty ? location.absoluteString : udn,
                               name: name.isEmpty ? location.host ?? "DLNA 音箱" : name,
                               location: location,
-                              transportURL: try httpURL(transport.value("controlURL"), relativeTo: base),
+                              transportURL: transportURL,
                               transportService: transport.value("serviceType"),
-                              renderingURL: try rendering.flatMap { element in
-                                  let path = element.value("controlURL")
-                                  return path.isEmpty ? nil : try httpURL(path, relativeTo: base)
-                              }, renderingService: rendering?.value("serviceType"))
+                              renderingURL: renderingURL, renderingService: rendering?.value("serviceType"))
         }
         throw APIError.message("该设备未提供 DLNA 音频播放服务")
     }
 
-    private func responseData(for request: URLRequest) async throws -> (Data, URLResponse) {
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+    private func responseData(for request: URLRequest, via session: URLSession? = nil) async throws -> (Data, URLResponse) {
+        let activeSession = session ?? dlnaSession
+        let (bytes, response) = try await activeSession.bytes(for: request)
         var data = Data()
         for try await byte in bytes {
             guard data.count < 2 * 1024 * 1024 else { throw APIError.message("DLNA 响应过大") }
@@ -136,7 +207,7 @@ final class DLNAClient {
         request.setValue("Bearer \(session.token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["track_id": track.id])
-        let (data, response) = try await responseData(for: request)
+        let (data, response) = try await responseData(for: request, via: URLSession.shared)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let path = json["media_path"] as? String, path.hasPrefix("/api/v1/dlna/media/") else {
@@ -204,7 +275,7 @@ final class DLNAClient {
             request.timeoutInterval = 10
             request.cachePolicy = .reloadIgnoringLocalCacheData
             do {
-                let (data, response) = try await responseData(for: request)
+                let (data, response) = try await responseData(for: request, via: URLSession.shared)
                 guard (response as? HTTPURLResponse)?.statusCode == 200,
                       let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let items = json["items"] as? [[String: Any]] else {
@@ -337,8 +408,21 @@ final class DLNAClient {
             var descriptors = channels.map { pollfd(fd: $0.fd, events: Int16(POLLIN), revents: 0) }
             guard poll(&descriptors, nfds_t(descriptors.count), 100) > 0 else { continue }
             for descriptor in descriptors where descriptor.revents & Int16(POLLIN) != 0 {
-                let count = recv(descriptor.fd, &buffer, buffer.count, 0)
-                if count > 0, let url = location(in: String(decoding: buffer.prefix(count), as: UTF8.self)) { result.locations.insert(url) }
+                var sender = sockaddr_in()
+                var senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let count = withUnsafeMutablePointer(to: &sender) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        recvfrom(descriptor.fd, &buffer, buffer.count, 0, sa, &senderLen)
+                    }
+                }
+                guard count > 0 else { continue }
+                var senderBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                guard inet_ntop(AF_INET, &sender.sin_addr, &senderBuf, socklen_t(senderBuf.count)) != nil else { continue }
+                let senderIP = String(cString: senderBuf)
+                if let url = location(in: String(decoding: buffer.prefix(count), as: UTF8.self)),
+                   url.host?.lowercased() == senderIP.lowercased() {
+                    result.locations.insert(url)
+                }
             }
         }
         if unicast && channels.isEmpty { result.failure = "没有可执行单播搜索的私有 IPv4 网段。" }

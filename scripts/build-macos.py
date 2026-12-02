@@ -4,7 +4,7 @@ import hashlib
 import plistlib
 import shutil
 import subprocess
-from version import ROOT, macos_source_digest, stem, version
+from version import MACOS_SHARED_IOS_SOURCES, ROOT, macos_source_digest, stem, version
 
 
 def run(*args):
@@ -23,7 +23,7 @@ def main():
     resources = app / "Contents/Resources"
     executable.mkdir(parents=True)
     resources.mkdir()
-    sources = [ROOT / "ios/Resona" / name for name in ("API.swift", "Player.swift", "Lyrics.swift", "Offline.swift", "TrackSelection.swift", "DLNA.swift", "DLNAMediaRelay.swift", "DLNAOutputPicker.swift", "PlaybackRecord.swift", "RAOPOutput.swift")]
+    sources = [ROOT / "ios/Resona" / name for name in MACOS_SHARED_IOS_SOURCES]
     sources += sorted((ROOT / "macos/Resona").glob("*.swift"))
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
     for arch in ("arm64", "x86_64"):

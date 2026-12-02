@@ -207,6 +207,12 @@ int main() {
     const auto count = messenger.actions.size();
     desktop.HandleMessage(WM_CLOSE, 0, 0);
     Check(messenger.actions.size() == count, "duplicate quit requests ignored");
+    constexpr UINT force_exit_timer = WM_APP + 25;
+    Check(desktop.HandleMessage(WM_TIMER, force_exit_timer, 0) == 0,
+          "force-exit timer is handled");
+    MSG exit_msg{};
+    Check(PeekMessage(&exit_msg, owner, WM_APP + 21, WM_APP + 21, PM_REMOVE) != FALSE,
+          "force-exit timer posts kExit fallback");
     for (const int size : {16, 20, 24, 32}) {
       for (const bool light : {false, true}) {
         HICON icon = CreateTrayLogo(size, light);

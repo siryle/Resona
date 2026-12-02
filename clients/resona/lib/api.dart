@@ -141,9 +141,14 @@ class ResonaAPI {
     }
     final response = await request.close().timeout(const Duration(seconds: 30));
     final bytes = await limitedBytes(response, 8 << 20);
-    final decoded = bytes.isEmpty
-        ? <String, dynamic>{}
-        : jsonDecode(utf8.decode(bytes));
+    Object? decoded;
+    if (bytes.isNotEmpty) {
+      try {
+        decoded = jsonDecode(utf8.decode(bytes, allowMalformed: true));
+      } on FormatException {
+        decoded = null;
+      }
+    }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw APIException(
         response.statusCode == 401
@@ -153,7 +158,14 @@ class ResonaAPI {
         response.statusCode,
       );
     }
-    return Map<String, dynamic>.from(decoded as Map);
+    if (bytes.isEmpty) return <String, dynamic>{};
+    if (decoded is! Map) {
+      throw APIException(
+        '服务器返回了无效响应 (${response.statusCode})',
+        response.statusCode,
+      );
+    }
+    return Map<String, dynamic>.from(decoded);
   }
 
   // Resolve every redirect ourselves: the Resona bearer token never reaches a CDN.

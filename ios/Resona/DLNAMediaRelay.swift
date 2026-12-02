@@ -2,7 +2,38 @@ import Darwin
 import Foundation
 import Network
 
-private final class DLNARelayRedirectDelegate: NSObject, URLSessionTaskDelegate {
+private final class ChunkedStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var responseContinuation: CheckedContinuation<HTTPURLResponse, Error>?
+    private var streamContinuation: AsyncThrowingStream<Data, Error>.Continuation?
+    private var completed = false
+
+    private func withLock<T>(_ work: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return work()
+    }
+
+    func start(request: URLRequest, session: URLSession) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) {
+        var continuationBox: AsyncThrowingStream<Data, Error>.Continuation?
+        let stream = AsyncThrowingStream<Data, Error> { continuation in
+            continuationBox = continuation
+        }
+        guard let streamCont = continuationBox else {
+            throw APIError.message("无法初始化流式传输")
+        }
+        withLock { self.streamContinuation = streamCont }
+        let task = session.dataTask(with: request)
+        streamCont.onTermination = { _ in
+            task.cancel()
+        }
+        let response = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<HTTPURLResponse, Error>) in
+            withLock { self.responseContinuation = cont }
+            task.resume()
+        }
+        return (response, stream)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
@@ -15,14 +46,58 @@ private final class DLNARelayRedirectDelegate: NSObject, URLSessionTaskDelegate 
         redirected.setValue(nil, forHTTPHeaderField: "Cookie")
         completionHandler(redirected)
     }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        lock.lock()
+        let respCont = responseContinuation
+        responseContinuation = nil
+        lock.unlock()
+        guard let http = response as? HTTPURLResponse else {
+            respCont?.resume(throwing: URLError(.badServerResponse))
+            completionHandler(.cancel)
+            return
+        }
+        respCont?.resume(returning: http)
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if data.isEmpty { return }
+        lock.lock()
+        let streamCont = streamContinuation
+        lock.unlock()
+        streamCont?.yield(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let respCont = responseContinuation
+        responseContinuation = nil
+        let streamCont = streamContinuation
+        streamContinuation = nil
+        let alreadyCompleted = completed
+        completed = true
+        lock.unlock()
+        guard !alreadyCompleted else { return }
+        if let error {
+            respCont?.resume(throwing: error)
+            streamCont?.finish(throwing: error)
+        } else {
+            respCont?.resume(throwing: URLError(.unknown))
+            streamCont?.finish()
+        }
+    }
 }
 
-@MainActor
-final class DLNAMediaRelay {
+final class DLNAMediaRelay: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "app.resona.dlna-relay", qos: .userInitiated)
+    private let lock = NSLock()
     private let http: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
-        return URLSession(configuration: configuration, delegate: DLNARelayRedirectDelegate(), delegateQueue: nil)
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration)
     }()
     private var listener: NWListener?
     private var startup: CheckedContinuation<UInt16, Error>?
@@ -36,70 +111,96 @@ final class DLNAMediaRelay {
     private var session: Session?
 
     deinit {
-        listener?.cancel()
-        connections.values.forEach { $0.cancel() }
+        close()
         http.invalidateAndCancel()
+    }
+
+    private func withLock<T>(_ work: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return work()
     }
 
     func prepare(track: Track, audio: URL?, cover: URL?, session: Session?, target: URL) async throws -> (URL, URL?) {
         guard audio != nil || session != nil else { throw APIError.message("请连接服务器，或先下载歌曲再投送至音箱") }
         let host = try await Task.detached { try Self.localAddress(for: target.host ?? "") }.value
+        let existingPort = withLock { self.port }
         let relayPort: UInt16
-        if let port { relayPort = port } else {
-            let listener = try NWListener(using: .tcp, on: .any)
-            self.listener = listener
-            listener.newConnectionHandler = { [weak self] connection in
-                Task { @MainActor [weak self] in self?.accept(connection) }
+        if let existingPort {
+            relayPort = existingPort
+        } else {
+            let newListener = try NWListener(using: .tcp, on: .any)
+            newListener.newConnectionHandler = { [weak self] connection in
+                self?.accept(connection)
             }
             relayPort = try await withCheckedThrowingContinuation { continuation in
-                startup = continuation
-                listener.stateUpdateHandler = { [weak self, weak listener] state in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
+                withLock {
+                    self.listener = newListener
+                    self.startup = continuation
+                }
+                newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                    guard let self else { return }
+                    self.withLock {
                         switch state {
                         case .ready:
-                            guard let value = listener?.port?.rawValue else { return }
+                            guard let value = newListener?.port?.rawValue else { return }
                             self.port = value
                             self.startup?.resume(returning: value)
                             self.startup = nil
                         case .failed(let error):
+                            self.listener?.cancel()
+                            self.listener = nil
+                            self.port = nil
                             self.startup?.resume(throwing: error)
                             self.startup = nil
                         case .cancelled:
+                            self.listener = nil
+                            self.port = nil
                             self.startup?.resume(throwing: CancellationError())
                             self.startup = nil
                         default: break
                         }
                     }
                 }
-                listener.start(queue: .main)
+                newListener.start(queue: queue)
             }
         }
         try Task.checkCancellation()
-        self.track = track
-        self.audio = audio
-        self.cover = cover
-        self.session = session
-        token = UUID().uuidString
-        let base = URL(string: "http://\(host):\(relayPort)/\(token)/")!
+        let activeToken = withLock { () -> String in
+            self.track = track
+            self.audio = audio
+            self.cover = cover
+            self.session = session
+            let next = UUID().uuidString
+            self.token = next
+            return next
+        }
+        let base = URL(string: "http://\(host):\(relayPort)/\(activeToken)/")!
         return (base.appendingPathComponent("audio.\(track.format)"), cover != nil || (session != nil && track.artwork != nil) ? base.appendingPathComponent("cover") : nil)
     }
 
     func close() {
-        requests.values.forEach { $0.cancel() }
-        connections.values.forEach { $0.cancel() }
-        requests.removeAll()
-        connections.removeAll()
-        listener?.cancel()
-        listener = nil
-        port = nil
-        startup?.resume(throwing: CancellationError())
-        startup = nil
-        track = nil
-        audio = nil
-        cover = nil
-        session = nil
-        token = UUID().uuidString
+        let (reqs, conns, currentListener, pendingStartup) = withLock { () -> ([Task<Void, Never>], [NWConnection], NWListener?, CheckedContinuation<UInt16, Error>?) in
+            let r = Array(requests.values)
+            let c = Array(connections.values)
+            let l = listener
+            let s = startup
+            requests.removeAll()
+            connections.removeAll()
+            listener = nil
+            port = nil
+            startup = nil
+            track = nil
+            audio = nil
+            cover = nil
+            session = nil
+            token = UUID().uuidString
+            return (r, c, l, s)
+        }
+        reqs.forEach { $0.cancel() }
+        conns.forEach { $0.cancel() }
+        currentListener?.cancel()
+        pendingStartup?.resume(throwing: CancellationError())
     }
 
     nonisolated private static func localAddress(for host: String) throws -> String {
@@ -125,18 +226,27 @@ final class DLNAMediaRelay {
     }
 
     private func accept(_ connection: NWConnection) {
-        guard connections.count < 12 else { connection.cancel(); return }
         let id = UUID()
-        connections[id] = connection
-        connection.start(queue: .main)
-        requests[id] = Task { [weak self] in
+        let accepted = withLock { () -> Bool in
+            guard connections.count < 12 else { return false }
+            connections[id] = connection
+            return true
+        }
+        guard accepted else { connection.cancel(); return }
+        connection.start(queue: queue)
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { connection.cancel(); return }
             defer {
                 connection.cancel()
-                self.connections[id] = nil
-                self.requests[id] = nil
+                self.withLock {
+                    self.connections[id] = nil
+                    self.requests[id] = nil
+                }
             }
             do { try await self.serve(connection) } catch { connection.cancel() }
+        }
+        withLock {
+            requests[id] = task
         }
     }
 
@@ -212,11 +322,14 @@ final class DLNAMediaRelay {
         guard first.count == 3 else { try await headers(400, to: connection); return }
         let method = String(first[0])
         guard method == "GET" || method == "HEAD" else { try await headers(405, to: connection); return }
-        guard let track, first[1] == "/\(token)/audio.\(track.format)" || first[1] == "/\(token)/cover" else {
+        let (activeTrack, activeToken, activeAudio, activeCover, activeSession) = withLock {
+            (self.track, self.token, self.audio, self.cover, self.session)
+        }
+        guard let track = activeTrack, first[1] == "/\(activeToken)/audio.\(track.format)" || first[1] == "/\(activeToken)/cover" else {
             try await headers(404, to: connection); return
         }
         let isCover = first[1].hasSuffix("/cover")
-        let file = isCover ? cover : audio
+        let file = isCover ? activeCover : activeAudio
         let mime = isCover ? "image/jpeg" : DLNAClient.mime(track.format)
         let range = lines.dropFirst().compactMap { line -> String? in
             let parts = line.split(separator: ":", maxSplits: 1)
@@ -242,7 +355,7 @@ final class DLNAMediaRelay {
                 try await send(data, to: connection)
                 remaining -= UInt64(data.count)
             }
-        } else if let session {
+        } else if let session = activeSession {
             let resource = isCover ? "cover" : "stream"
             var request = URLRequest(url: session.server.appendingPathComponent("api/v1/tracks/\(track.id)/\(resource)"))
             request.httpMethod = method
@@ -250,9 +363,14 @@ final class DLNAMediaRelay {
             request.setValue("Bearer \(session.token)", forHTTPHeaderField: "Authorization")
             if let range { request.setValue(range, forHTTPHeaderField: "Range") }
             do {
-                let (bytes, response) = try await http.bytes(for: request)
-                defer { bytes.task.cancel() }
-                guard let response = response as? HTTPURLResponse, [200, 206, 416].contains(response.statusCode) else {
+                let delegate = ChunkedStreamDelegate()
+                let proxyConfig = URLSessionConfiguration.ephemeral
+                proxyConfig.httpShouldSetCookies = false
+                proxyConfig.urlCache = nil
+                let proxySession = URLSession(configuration: proxyConfig, delegate: delegate, delegateQueue: nil)
+                defer { proxySession.finishTasksAndInvalidate() }
+                let (response, stream) = try await delegate.start(request: request, session: proxySession)
+                guard [200, 206, 416].contains(response.statusCode) else {
                     try await headers(502, to: connection); return
                 }
                 for name in ["Content-Length", "Content-Range", "Content-Type"] {
@@ -260,16 +378,9 @@ final class DLNAMediaRelay {
                 }
                 try await headers(response.statusCode, fields: fields, to: connection)
                 guard method == "GET" else { return }
-                var chunk = Data()
-                chunk.reserveCapacity(65536)
-                for try await byte in bytes {
-                    chunk.append(byte)
-                    if chunk.count == 65536 {
-                        try await send(chunk, to: connection)
-                        chunk.removeAll(keepingCapacity: true)
-                    }
+                for try await chunk in stream {
+                    try await send(chunk, to: connection)
                 }
-                if !chunk.isEmpty { try await send(chunk, to: connection) }
             } catch {
                 connection.cancel()
                 throw error

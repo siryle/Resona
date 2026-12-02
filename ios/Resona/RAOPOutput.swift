@@ -51,7 +51,7 @@ enum RAOPError: LocalizedError {
 }
 
 final class RAOPDiscovery {
-    var onChange: (() -> Void)?
+    var onChange: (([RAOPDeviceInfo], Bool) -> Void)?
     private(set) var devices: [RAOPDeviceInfo] = []
     private(set) var hasAirPlay2Targets = false
 
@@ -192,8 +192,9 @@ final class RAOPDiscovery {
         devices = sorted
         hasAirPlay2Targets = externalAirPlay2
         if changed {
-            DispatchQueue.main.async { [weak self] in
-                self?.onChange?()
+            let callback = onChange
+            DispatchQueue.main.async {
+                callback?(sorted, externalAirPlay2)
             }
         }
     }
@@ -528,7 +529,6 @@ final class RAOPAudioEncoder {
     let codec: Codec
     let magicCookie: Data?
     private let pcmFormat: AVAudioFormat
-    private let alacFormat: AVAudioFormat?
     private let converter: AVAudioConverter?
     private let inputBuffer: AVAudioPCMBuffer
     private let compressedBuffer: AVAudioCompressedBuffer?
@@ -558,7 +558,6 @@ final class RAOPAudioEncoder {
             if let outFmt = AVAudioFormat(streamDescription: &asbd),
                let conv = AVAudioConverter(from: pcmFmt, to: outFmt) {
                 self.codec = .alac
-                self.alacFormat = outFmt
                 self.converter = conv
                 self.magicCookie = conv.magicCookie
                 self.compressedBuffer = AVAudioCompressedBuffer(format: outFmt, packetCapacity: 1, maximumPacketSize: 4096)
@@ -567,7 +566,6 @@ final class RAOPAudioEncoder {
         }
 
         self.codec = .pcmL16
-        self.alacFormat = nil
         self.converter = nil
         self.magicCookie = nil
         self.compressedBuffer = nil
@@ -706,7 +704,6 @@ final class RAOPAudioTap {
     private final class Context {
         let buffer: RAOPPCMBuffer
         let targetFormat: AVAudioFormat
-        var sourceFormat: AVAudioFormat?
         var converter: AVAudioConverter?
         var inputBuffer: AVAudioPCMBuffer?
         var outputBuffer: AVAudioPCMBuffer?
@@ -729,7 +726,6 @@ final class RAOPAudioTap {
             let inCap = AVAudioFrameCount(max(Int(maxFrames), 4096))
             let ratio = targetFormat.sampleRate / max(1, inFmt.sampleRate)
             let outCap = AVAudioFrameCount(max(Int(ceil(Double(inCap) * ratio)) + 256, 4096))
-            sourceFormat = inFmt
             converter = conv
             inputBytesPerFrame = max(1, Int(inFmt.streamDescription.pointee.mBytesPerFrame))
             inputBuffer = AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: inCap)
@@ -847,11 +843,15 @@ final class RAOPAudioTap {
 }
 
 final class RAOPSession: @unchecked Sendable {
-    var onDisconnect: ((String?) -> Void)?
+    private let callbackLock = NSLock()
+    private var _onDisconnect: ((String?) -> Void)?
+    var onDisconnect: ((String?) -> Void)? {
+        get { callbackLock.withLock { _onDisconnect } }
+        set { callbackLock.withLock { _onDisconnect = newValue } }
+    }
 
     private let host: String
     private let port: UInt16
-    private let deviceName: String
     private let encoder: RAOPAudioEncoder
     private let useEncryption: Bool
     private let crypto: RAOPCrypto?
@@ -906,7 +906,7 @@ final class RAOPSession: @unchecked Sendable {
     ) throws {
         self.host = host
         self.port = port
-        self.deviceName = deviceName
+        _ = deviceName
         self.encoder = RAOPAudioEncoder(supportedCodecs: codecs)
         self.useEncryption = encryptionTypes.isEmpty || encryptionTypes.contains(1)
         self.crypto = self.useEncryption ? try RAOPCrypto() : nil
@@ -980,11 +980,12 @@ final class RAOPSession: @unchecked Sendable {
     }
 
     func disconnect() {
+        onDisconnect = nil
         if DispatchQueue.getSpecific(key: queueKey) != nil {
             disconnectSync(sendTeardown: true, notify: false, reason: nil)
         } else {
-            queue.sync {
-                disconnectSync(sendTeardown: true, notify: false, reason: nil)
+            queue.async {
+                self.disconnectSync(sendTeardown: true, notify: false, reason: nil)
             }
         }
     }
@@ -999,10 +1000,10 @@ final class RAOPSession: @unchecked Sendable {
         self.remoteTimingAddr = peerAddr
 
         let (aFD, _) = try openUDPSocket()
-        let (cFD, cPort) = try openUDPSocket()
-        let (tFD, tPort) = try openUDPSocket()
         self.audioFD = aFD
+        let (cFD, cPort) = try openUDPSocket()
         self.controlFD = cFD
+        let (tFD, tPort) = try openUDPSocket()
         self.timingFD = tFD
         self.localControlPort = cPort
         self.localTimingPort = tPort
@@ -1211,16 +1212,24 @@ final class RAOPSession: @unchecked Sendable {
     }
 
     private func installUDPListeners() {
-        let cSrc = DispatchSource.makeReadSource(fileDescriptor: controlFD, queue: queue)
+        let cfd = controlFD
+        let cSrc = DispatchSource.makeReadSource(fileDescriptor: cfd, queue: queue)
         cSrc.setEventHandler { [weak self] in
             self?.handleControlPacket()
+        }
+        cSrc.setCancelHandler {
+            if cfd >= 0 { Darwin.close(cfd) }
         }
         cSrc.resume()
         controlSource = cSrc
 
-        let tSrc = DispatchSource.makeReadSource(fileDescriptor: timingFD, queue: queue)
+        let tfd = timingFD
+        let tSrc = DispatchSource.makeReadSource(fileDescriptor: tfd, queue: queue)
         tSrc.setEventHandler { [weak self] in
             self?.handleTimingPacket()
+        }
+        tSrc.setCancelHandler {
+            if tfd >= 0 { Darwin.close(tfd) }
         }
         tSrc.resume()
         timingSource = tSrc
@@ -1384,12 +1393,23 @@ final class RAOPSession: @unchecked Sendable {
         pendingVolumeTask = nil
         timer?.cancel()
         timer = nil
-        controlSource?.cancel()
+        if let controlSource {
+            controlFD = -1
+            controlSource.cancel()
+        }
         controlSource = nil
-        timingSource?.cancel()
+        if let timingSource {
+            timingFD = -1
+            timingSource.cancel()
+        }
         timingSource = nil
 
         if sendTeardown && rtspFD >= 0 {
+            var tv = timeval(tv_sec: 0, tv_usec: 500_000)
+            _ = withUnsafeBytes(of: &tv) { raw in
+                Darwin.setsockopt(rtspFD, SOL_SOCKET, SO_RCVTIMEO, raw.baseAddress, socklen_t(raw.count))
+                return Darwin.setsockopt(rtspFD, SOL_SOCKET, SO_SNDTIMEO, raw.baseAddress, socklen_t(raw.count))
+            }
             _ = try? rtspRequest("TEARDOWN")
         }
         for fd in [rtspFD, audioFD, controlFD, timingFD] where fd >= 0 {
@@ -1543,10 +1563,10 @@ final class RAOPOutputBackend: DirectAirPlayBackend {
     private(set) var lastError: String?
 
     init() {
-        discovery.onChange = { [weak self] in
+        discovery.onChange = { [weak self] discovered, externalAirPlay2 in
             guard let self else { return }
-            self.devices = self.discovery.devices.filter { !$0.requiresPassword }.map(\.asAudioOutputDevice)
-            self.hasAirPlay2Targets = self.discovery.hasAirPlay2Targets || self.discovery.devices.contains { $0.requiresPassword }
+            self.devices = discovered.filter { !$0.requiresPassword }.map(\.asAudioOutputDevice)
+            self.hasAirPlay2Targets = externalAirPlay2 || discovered.contains { $0.requiresPassword }
             self.onStateChange?()
         }
     }

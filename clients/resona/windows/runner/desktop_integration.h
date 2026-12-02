@@ -30,7 +30,7 @@ class DesktopIntegration {
   void Quit();
   void Action(const std::string& action, const std::string& argument = "");
   void Update(const Map& state);
-  void NotifyAudioOutputs(bool initial = false);
+  void NotifyAudioOutputs();
   void UpdateSmtc();
   Map Preferences() const;
   bool SavePreferences();
@@ -63,6 +63,7 @@ class DesktopIntegration {
   std::wstring title_ = L"Resona", artist_, album_, lyric_;
   std::string mode_ = "sequential";
   std::unique_ptr<AudioState> audio_;
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 
 #endif

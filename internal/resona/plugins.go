@@ -205,10 +205,14 @@ func (p *Plugins) configure(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		next.Token = strings.TrimSpace(next.Token)
+		next.APIURL = strings.TrimRight(strings.TrimSpace(next.APIURL), "/")
+		if next.APIURL != settings.Music.APIURL && next.APIURL != "" && next.APIURL != "local" && next.Token == "" && settings.Music.Token != "" {
+			apiError(w, 400, "更改 Bot API 地址时请重新填写 Bot Token")
+			return
+		}
 		if next.Token == "" {
 			next.Token = settings.Music.Token
 		}
-		next.APIURL = strings.TrimRight(strings.TrimSpace(next.APIURL), "/")
 		if next.Token != "" && !botTokenPattern.MatchString(next.Token) {
 			apiError(w, 400, "Bot Token 格式无效")
 			return
@@ -242,6 +246,11 @@ func (p *Plugins) configure(w http.ResponseWriter, r *http.Request) {
 		}
 		if next.APIHash == "" {
 			next.APIHash = settings.Telegram.APIHash
+		}
+		if (next.ProxyType != settings.Telegram.ProxyType || next.ProxyHost != settings.Telegram.ProxyHost || next.ProxyPort != settings.Telegram.ProxyPort) &&
+			next.ProxyPassword == "" && settings.Telegram.ProxyPassword != "" {
+			apiError(w, 400, "更改代理配置时请重新填写代理密码")
+			return
 		}
 		if next.ProxyPassword == "" {
 			next.ProxyPassword = settings.Telegram.ProxyPassword

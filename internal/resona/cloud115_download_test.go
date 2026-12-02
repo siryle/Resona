@@ -236,3 +236,47 @@ func TestCloudDownloadFallbackDoesNotHideExpiredLogin(t *testing.T) {
 		t.Fatal("expired login was reported as a protocol compatibility issue", err)
 	}
 }
+
+func TestCloudDownloadLeaderCancelPreservesWaiter(t *testing.T) {
+	s := testServer(t)
+	seedCloud(t, s)
+	key := cloudTestCipher(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		cloudDownloadResponse(t, w, r, key, "7", "https://cdnfhnfile.115cdn.net/song.flac?f=1")
+	}))
+	defer api.Close()
+	s.cloud.apiURL = api.URL
+	file := RemoteFile{Account: "42", FileID: "7", PickCode: "abcdefghijklmnopq"}
+
+	leaderCtx, cancelLeader := context.WithCancel(t.Context())
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, err := s.cloud.downloadURL(leaderCtx, file, "Player")
+		leaderErr <- err
+	}()
+	<-started
+
+	waiterRes := make(chan string, 1)
+	waiterErr := make(chan error, 1)
+	go func() {
+		link, err := s.cloud.downloadURL(t.Context(), file, "Player")
+		waiterRes <- link
+		waiterErr <- err
+	}()
+
+	cancelLeader()
+	if err := <-leaderErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected leader context.Canceled, got %v", err)
+	}
+	close(release)
+	if err := <-waiterErr; err != nil {
+		t.Fatalf("waiter failed after leader cancelled: %v", err)
+	}
+	if link := <-waiterRes; !strings.HasPrefix(link, "https://cdnfhnfile.115cdn.net/") {
+		t.Fatalf("unexpected waiter link: %q", link)
+	}
+}

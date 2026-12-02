@@ -83,6 +83,8 @@ func TestDLNAParsingSSRFAndMetadata(t *testing.T) {
 
 	for _, bad := range []string{
 		"http://169.254.169.254/latest/meta-data/",
+		"http://169.254.170.2/v2/credentials/",
+		"http://[fd00:ec2::254]/latest/meta-data/",
 		"http://8.8.8.8/desc.xml",
 		"ftp://192.168.1.10/desc.xml",
 		"http://user:pass@192.168.1.10/desc.xml",
@@ -91,6 +93,10 @@ func TestDLNAParsingSSRFAndMetadata(t *testing.T) {
 		if _, err := validateDLNAURL(ctx, bad, false); err == nil {
 			t.Fatalf("expected SSRF validation to reject %q", bad)
 		}
+	}
+	crossHostXML := `<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><URLBase>http://192.168.1.99:1400/</URLBase><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType><friendlyName>Rogue</friendlyName><UDN>uuid:rogue</UDN><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>http://192.168.1.99:1400/ctrl</controlURL></service></serviceList></device></root>`
+	if _, err := parseUPnPDeviceXML(ctx, "http://192.168.1.50:1400/desc.xml", []byte(crossHostXML), false); err == nil {
+		t.Fatalf("expected cross-host controlURL to be rejected")
 	}
 	if _, err := validateDLNAURL(ctx, "http://192.168.1.20:1400/desc.xml", false); err != nil {
 		t.Fatalf("expected private LAN URL to pass: %v", err)
@@ -312,5 +318,36 @@ func TestDLNAControlAndScopedMediaTickets(t *testing.T) {
 	}
 	if rw := request(h, "GET", mediaPath, "", ""); rw.Code != 404 {
 		t.Fatalf("expected revoked ticket to return 404, got %d", rw.Code)
+	}
+}
+
+func TestDLNADiscoverPreservesActiveAndManualDevices(t *testing.T) {
+	s := testServer(t)
+	s.dlna.allowLoopback = true
+	activeDev := DLNADevice{
+		UDN:                "uuid:active-dev",
+		Name:               "Active Speaker",
+		Location:           "http://127.0.0.1:1/unreachable.xml",
+		AVTransportControl: "http://127.0.0.1:1/avt",
+	}
+	manualDev := DLNADevice{
+		UDN:                "uuid:manual-dev",
+		Name:               "Manual Speaker",
+		Location:           "http://127.0.0.1:2/manual.xml",
+		AVTransportControl: "http://127.0.0.1:2/avt",
+		Manual:             true,
+	}
+	s.dlna.mu.Lock()
+	s.dlna.devices[activeDev.UDN] = activeDev
+	s.dlna.devices[manualDev.UDN] = manualDev
+	s.dlna.activeUDN = activeDev.UDN
+	s.dlna.settings.ManualLocations = []string{manualDev.Location}
+	s.dlna.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	list := s.dlna.discover(ctx, 1)
+	if len(list) != 2 {
+		t.Fatalf("expected active and manual devices to be retained across failed discover, got %+v", list)
 	}
 }

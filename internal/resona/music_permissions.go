@@ -8,6 +8,20 @@ import (
 	"strings"
 )
 
+func ensureMusicMode(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() == 0777 {
+		return nil
+	}
+	if err := os.Chmod(path, 0777); err != nil && !errors.Is(err, os.ErrPermission) {
+		return err
+	}
+	return nil
+}
+
 func musicDirectory(root, dir string) (string, error) {
 	if !within(root, dir) {
 		return "", errors.New("destination escapes music directory")
@@ -20,7 +34,7 @@ func musicDirectory(root, dir string) (string, error) {
 		return "", errors.New("music root must be a resolved directory")
 	}
 	// chmod explicitly because mkdir permissions are filtered by the process umask.
-	if err := os.Chmod(root, 0777); err != nil {
+	if err := ensureMusicMode(root); err != nil {
 		return "", err
 	}
 	relative, _ := filepath.Rel(root, dir)
@@ -36,7 +50,7 @@ func musicDirectory(root, dir string) (string, error) {
 		if err != nil || !within(root, next) {
 			return "", errors.New("destination escapes music directory")
 		}
-		if err := os.Chmod(next, 0777); err != nil {
+		if err := ensureMusicMode(next); err != nil {
 			return "", err
 		}
 		resolved = next
@@ -62,7 +76,17 @@ func musicPermissions(root, path string) error {
 		if entry.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		return os.Chmod(path, 0777)
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode().Perm() == 0777 {
+			return nil
+		}
+		if err := os.Chmod(path, 0777); err != nil && !errors.Is(err, os.ErrPermission) {
+			return err
+		}
+		return nil
 	})
 }
 

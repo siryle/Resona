@@ -111,6 +111,26 @@ func TestManagedFilesBoundariesBusyAndRollback(t *testing.T) {
 	if w := request(h, "POST", "/api/v1/files/operations", bad, token); w.Code != 400 {
 		t.Fatal("root deletion accepted")
 	}
+	for _, protected := range []string{
+		`{"action":"delete","root":"library","paths":[""]}`,
+		`{"action":"delete","root":"inbox","paths":["."]}`,
+		`{"action":"move","root":"library","paths":["../library"],"target_root":"inbox","target":""}`,
+		`{"action":"delete","root":"filesystem","paths":["` + filepath.ToSlash(filepath.Join(s.config.DataDir, "auth.json")) + `"]}`,
+	} {
+		if w := request(h, "POST", "/api/v1/files/operations", protected, token); w.Code != 400 {
+			t.Fatalf("protected path mutation accepted (%s): %d %s", protected, w.Code, w.Body.String())
+		}
+	}
+	pluginFile := filepath.Join(s.store.pluginInbox(s.config), "ok.mp3")
+	if _, err := musicDirectory(s.store.pluginInbox(s.config), s.store.pluginInbox(s.config)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pluginFile, []byte("ok"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if w := request(h, "POST", "/api/v1/files/operations", `{"action":"delete","root":"plugins","paths":["ok.mp3"]}`, token); w.Code != 200 {
+		t.Fatalf("deleting inside plugin inbox failed: %d %s", w.Code, w.Body.String())
+	}
 	r := httptest.NewRequest("POST", "/api/v1/files/operations", strings.NewReader(bad))
 	r.Header.Set("Authorization", "Bearer "+token)
 	r.Header.Set("Origin", "https://evil.example")

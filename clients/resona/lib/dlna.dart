@@ -236,23 +236,91 @@ class _UpnpDeviceEntry {
   final List<_UpnpServiceEntry> services = [];
 }
 
+bool isSafeDlnaUri(Uri uri) {
+  if (!['http', 'https'].contains(uri.scheme.toLowerCase()) ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty) {
+    return false;
+  }
+  final cleaned =
+      uri.host.replaceAll(RegExp(r'^\[|\]$'), '').split('%').first.toLowerCase();
+  final ip = InternetAddress.tryParse(cleaned);
+  if (ip != null) {
+    final raw = ip.rawAddress;
+    if (ip.type == InternetAddressType.IPv4 && raw.length == 4) {
+      return _isAllowedIPv4(raw[0], raw[1], raw[2], raw[3]);
+    }
+    if (ip.type == InternetAddressType.IPv6 && raw.length == 16) {
+      var zeroPrefix = true;
+      for (var i = 0; i < 15; i++) {
+        if (raw[i] != 0) {
+          zeroPrefix = false;
+          break;
+        }
+      }
+      if (zeroPrefix && raw[15] == 0) return false;
+      if (raw[0] == 0xFF) return false;
+      var mapped = true;
+      for (var i = 0; i < 10; i++) {
+        if (raw[i] != 0) {
+          mapped = false;
+          break;
+        }
+      }
+      if (mapped && raw[10] == 0xFF && raw[11] == 0xFF) {
+        return _isAllowedIPv4(raw[12], raw[13], raw[14], raw[15]);
+      }
+      const ec2Imds = [0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54];
+      var isImds = true;
+      for (var i = 0; i < 16; i++) {
+        if (raw[i] != ec2Imds[i]) {
+          isImds = false;
+          break;
+        }
+      }
+      if (isImds) return false;
+      if (zeroPrefix && raw[15] == 1) return true;
+      if ((raw[0] & 0xFE) == 0xFC) return true;
+      if (raw[0] == 0xFE && (raw[1] & 0xC0) == 0x80) return true;
+      return false;
+    }
+    return false;
+  }
+  return cleaned == 'localhost' ||
+      cleaned.endsWith('.local') ||
+      !cleaned.contains('.');
+}
+
+bool _isAllowedIPv4(int a, int b, int c, int d) {
+  if (a == 0 || (a & 0xF0) == 0xE0) return false;
+  if (a == 255 && b == 255 && c == 255 && d == 255) return false;
+  if (a == 169 && b == 254 && c == 169 && d == 254) return false;
+  if (a == 169 && b == 254 && c == 170 && d == 2) return false;
+  return a == 127 ||
+      a == 10 ||
+      (a == 172 && b >= 16 && b <= 31) ||
+      (a == 192 && b == 168) ||
+      (a == 169 && b == 254);
+}
+
+bool _sameDlnaHost(Uri a, Uri b) =>
+    a.host.toLowerCase() == b.host.toLowerCase();
+
 DlnaDevice? parseUpnpDeviceXml(
   String location,
   String xml, {
   bool manual = false,
 }) {
   final locationUri = Uri.tryParse(location);
-  if (locationUri == null ||
-      !['http', 'https'].contains(locationUri.scheme) ||
-      locationUri.host.isEmpty) {
+  if (locationUri == null || !isSafeDlnaUri(locationUri)) {
     return null;
   }
   final urlBaseRaw = parseSoapTag(xml, 'URLBase');
   final urlBase = urlBaseRaw == null ? null : Uri.tryParse(urlBaseRaw);
   final baseUri =
       (urlBase != null &&
-          ['http', 'https'].contains(urlBase.scheme) &&
-          urlBase.host.isNotEmpty)
+          isSafeDlnaUri(urlBase) &&
+          _sameDlnaHost(urlBase, locationUri))
       ? urlBase
       : locationUri;
 
@@ -323,7 +391,17 @@ DlnaDevice? parseUpnpDeviceXml(
     String rcUrl = '';
     for (final svc in dev.services) {
       if (svc.controlUrl.isEmpty) continue;
-      final resolved = baseUri.resolve(svc.controlUrl).toString();
+      final Uri resolvedUri;
+      try {
+        resolvedUri = baseUri.resolve(svc.controlUrl);
+      } on FormatException {
+        continue;
+      }
+      if (!isSafeDlnaUri(resolvedUri) ||
+          !_sameDlnaHost(resolvedUri, locationUri)) {
+        continue;
+      }
+      final resolved = resolvedUri.toString();
       if (svc.serviceType.startsWith('urn:schemas-upnp-org:service:AVTransport:') &&
           avUrl.isEmpty) {
         avUrl = resolved;
@@ -383,8 +461,19 @@ class DlnaClient {
         if (event == RawSocketEvent.read) {
           Datagram? dg;
           while ((dg = socket?.receive()) != null) {
-            final loc = parseSsdpLocation(utf8.decode(dg!.data, allowMalformed: true));
-            if (loc != null) locations.add(loc);
+            if (locations.length >= 64) continue;
+            final datagram = dg!;
+            final loc = parseSsdpLocation(
+              utf8.decode(datagram.data, allowMalformed: true),
+            );
+            if (loc == null) continue;
+            final locUri = Uri.tryParse(loc);
+            if (locUri != null &&
+                isSafeDlnaUri(locUri) &&
+                locUri.host.replaceAll(RegExp(r'^\[|\]$'), '').toLowerCase() ==
+                    datagram.address.address.toLowerCase()) {
+              locations.add(loc);
+            }
           }
         }
       });
@@ -418,14 +507,12 @@ class DlnaClient {
   }) async {
     if (_closed) return null;
     final uri = Uri.tryParse(location.trim());
-    if (uri == null ||
-        !['http', 'https'].contains(uri.scheme) ||
-        uri.host.isEmpty ||
-        uri.userInfo.isNotEmpty) {
+    if (uri == null || !isSafeDlnaUri(uri)) {
       return null;
     }
     try {
       final request = await _http.getUrl(uri).timeout(const Duration(seconds: 4));
+      request.followRedirects = false;
       final response = await request.close().timeout(const Duration(seconds: 4));
       if (response.statusCode != 200) {
         await response.drain<void>();
@@ -448,7 +535,10 @@ class DlnaClient {
     String action,
     String innerXml,
   ) async {
-    final uri = Uri.parse(controlUrl);
+    final uri = Uri.tryParse(controlUrl);
+    if (uri == null || !isSafeDlnaUri(uri)) {
+      throw const APIException('无效的 DLNA 控制地址');
+    }
     final envelope =
         '<?xml version="1.0" encoding="utf-8"?>'
         '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
@@ -456,6 +546,7 @@ class DlnaClient {
         '<s:Body><u:$action xmlns:u="$serviceType">$innerXml</u:$action></s:Body>'
         '</s:Envelope>';
     final request = await _http.postUrl(uri).timeout(const Duration(seconds: 5));
+    request.followRedirects = false;
     request.headers.set(HttpHeaders.contentTypeHeader, 'text/xml; charset="utf-8"');
     request.headers.set('SOAPAction', '"$serviceType#$action"');
     request.write(envelope);
@@ -556,26 +647,10 @@ class DlnaClient {
       'GetPositionInfo',
       '<InstanceID>0</InstanceID>',
     );
-    int? volume;
-    if (device.renderingControlUrl.isNotEmpty) {
-      try {
-        final volXml = await _soap(
-          device.renderingControlUrl,
-          dlnaRenderingControlService,
-          'GetVolume',
-          '<InstanceID>0</InstanceID><Channel>Master</Channel>',
-        );
-        final rawVol = parseSoapTag(volXml, 'CurrentVolume');
-        if (rawVol != null) volume = int.tryParse(rawVol);
-      } catch (_) {
-        /* RenderingControl volume query is optional across renderers. */
-      }
-    }
     return DlnaTransportState(
       state: parseSoapTag(infoXml, 'CurrentTransportState') ?? '',
       position: parseHms(parseSoapTag(posXml, 'RelTime') ?? ''),
       duration: parseHms(parseSoapTag(posXml, 'TrackDuration') ?? ''),
-      volume: volume,
     );
   }
 
@@ -745,20 +820,47 @@ class DlnaMediaRelay {
         if (match != null) {
           final startRaw = match.group(1)!;
           final endRaw = match.group(2)!;
-          int start;
-          int end;
+          if (startRaw.isEmpty && endRaw.isEmpty) {
+            request.response.statusCode =
+                HttpStatus.requestedRangeNotSatisfiable;
+            request.response.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes */$length',
+            );
+            return;
+          }
+          int? start;
+          int? end;
           if (startRaw.isEmpty) {
-            final suffix = int.tryParse(endRaw) ?? 0;
-            start = (length - suffix).clamp(0, length - 1);
+            final suffix = int.tryParse(endRaw);
+            if (suffix == null || suffix <= 0) {
+              request.response.statusCode =
+                  HttpStatus.requestedRangeNotSatisfiable;
+              request.response.headers.set(
+                HttpHeaders.contentRangeHeader,
+                'bytes */$length',
+              );
+              return;
+            }
+            start = suffix >= length ? 0 : length - suffix;
             end = length - 1;
           } else {
-            start = int.parse(startRaw);
-            end = endRaw.isEmpty ? length - 1 : int.parse(endRaw).clamp(start, length - 1);
-          }
-          if (start >= length || start > end) {
-            request.response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
-            request.response.headers.set(HttpHeaders.contentRangeHeader, 'bytes */$length');
-            return;
+            start = int.tryParse(startRaw);
+            final parsedEnd =
+                endRaw.isEmpty ? length - 1 : int.tryParse(endRaw);
+            if (start == null ||
+                parsedEnd == null ||
+                start >= length ||
+                parsedEnd < start) {
+              request.response.statusCode =
+                  HttpStatus.requestedRangeNotSatisfiable;
+              request.response.headers.set(
+                HttpHeaders.contentRangeHeader,
+                'bytes */$length',
+              );
+              return;
+            }
+            end = parsedEnd >= length ? length - 1 : parsedEnd;
           }
           request.response.statusCode = HttpStatus.partialContent;
           request.response.headers.set(

@@ -92,38 +92,62 @@ assert.deepEqual(
 async function testWebAppBoot() {
   const staticDir = path.join(__dirname, "static");
   const elements = new Map();
-  const makeElement = (id) => ({
-    id,
-    value: "",
-    textContent: "",
-    hidden: false,
-    disabled: false,
-    readOnly: false,
-    required: false,
-    minLength: 0,
-    autocomplete: "",
-    placeholder: "",
-    checked: false,
-    indeterminate: false,
-    dataset: {},
-    style: { setProperty() {} },
-    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-    elements: { namedItem: () => makeElement("field") },
-    addEventListener() {},
-    setAttribute() {},
-    removeAttribute() {},
-    append() {},
-    replaceChildren() {},
-    querySelectorAll: () => [],
-    querySelector: () => null,
-    focus() {},
-    pause() {},
-    load() {},
-    close() {},
-    showModal() {},
-    getBoundingClientRect: () => ({ height: 0 }),
-    contains: () => false,
-  });
+  const makeElement = (id) => {
+    const node = {
+      id,
+      value: "",
+      textContent: "",
+      hidden: false,
+      disabled: false,
+      readOnly: false,
+      required: false,
+      minLength: 0,
+      autocomplete: "",
+      placeholder: "",
+      checked: false,
+      indeterminate: false,
+      paused: true,
+      duration: 180,
+      currentTime: 10,
+      volume: 1,
+      defaultPlaybackRate: 1,
+      playbackRate: 1,
+      scrollTop: 0,
+      children: [],
+      dataset: {},
+      style: { setProperty() {} },
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      elements: { namedItem: () => makeElement("field") },
+      addEventListener() {},
+      setAttribute() {},
+      removeAttribute() {},
+      remove() {},
+      append(...items) {
+        node.children.push(...items);
+      },
+      replaceChildren(...items) {
+        node.children = [...items];
+      },
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      closest: () => null,
+      matches: () => false,
+      focus() {},
+      pause() {
+        node.paused = true;
+      },
+      play() {
+        node.paused = false;
+        return Promise.resolve();
+      },
+      load() {},
+      close() {},
+      showModal() {},
+      getBoundingClientRect: () => ({ height: 0 }),
+      contains: () => false,
+    };
+    return node;
+  };
   const getEl = (id) => {
     if (!elements.has(id)) elements.set(id, makeElement(id));
     return elements.get(id);
@@ -131,13 +155,32 @@ async function testWebAppBoot() {
   getEl("login-button").textContent = "正在连接服务器…";
   getEl("login-button").disabled = true;
 
+  let positionState = null;
+  const mediaHandlers = new Map();
   const docListeners = new Map();
   const fetched = [];
   const storage = new Map();
   const ctx = {
     console,
+    URL,
     URLSearchParams,
-    navigator: {},
+    MediaMetadata: class {
+      constructor(init) {
+        Object.assign(this, init);
+      }
+    },
+    navigator: {
+      mediaSession: {
+        metadata: null,
+        playbackState: "none",
+        setPositionState(value) {
+          positionState = value;
+        },
+        setActionHandler(action, fn) {
+          mediaHandlers.set(action, fn);
+        },
+      },
+    },
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
@@ -210,6 +253,44 @@ async function testWebAppBoot() {
   assert.equal(getEl("login-button").disabled, false);
   assert.equal(getEl("login-button").textContent, "进入音乐空间 ↗");
   assert.equal(getEl("login-error").textContent, "");
+
+  // MediaSession setPositionState keeps positive playbackRate even while paused.
+  vm.runInContext(
+    `
+    state.user = true;
+    state.playbackRate = 1.5;
+    state.current = { id: "t1", title: "Track", artist: "Artist", album: "Album", format: "mp3", duration: 180 };
+    audio.paused = true;
+    updateMediaSession();
+    `,
+    ctx,
+  );
+  assert.equal(positionState.playbackRate, 1.5);
+  assert.equal(ctx.navigator.mediaSession.playbackState, "paused");
+
+  // Large queues are windowed cleanly instead of creating all 2000 DOM rows at once.
+  vm.runInContext(
+    `
+    $("queue-panel").hidden = false;
+    state.queueLimit = 200;
+    state.queue = Array.from({ length: 2000 }, (_, i) => ({
+      id: "q-" + i, title: "Song " + i, artist: "Artist", duration: 120,
+    }));
+    renderQueue();
+    `,
+    ctx,
+  );
+  assert(getEl("queue-list").children.length < 210);
+
+  // showLogin clears sensitive DOM containers, MediaSession metadata, and mediaSession action guards.
+  getEl("logs-list").append(makeElement("log-secret"));
+  ctx.navigator.mediaSession.metadata = { title: "Secret" };
+  vm.runInContext("showLogin();", ctx);
+  assert.equal(getEl("logs-list").children.length, 0);
+  assert.equal(ctx.navigator.mediaSession.metadata, null);
+  assert.equal(ctx.navigator.mediaSession.playbackState, "none");
+  // Guarded handler must no-op cleanly after logout.
+  mediaHandlers.get("pause")();
 }
 
 testWebAppBoot()

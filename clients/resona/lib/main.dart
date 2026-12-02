@@ -142,166 +142,170 @@ class ResonaApp extends StatelessWidget {
     required this.controller,
     this.desktopIntegration,
   });
+  static final Map<(Brightness, bool), ThemeData> _themeCache = {};
+
   ThemeData theme(Brightness brightness) {
-    final dark = brightness == Brightness.dark;
     final windows = defaultTargetPlatform == TargetPlatform.windows;
-    final palette = dark ? ResonaPalette.dark : ResonaPalette.light;
-    final scheme =
-        ColorScheme.fromSeed(
-          seedColor: const Color(0xffb54720),
-          brightness: brightness,
-        ).copyWith(
-          primary: dark ? const Color(0xffea7e55) : const Color(0xffa43c17),
-          onPrimary: const Color(0xfffcfbf8),
-          surface: dark ? const Color(0xff121110) : const Color(0xfff6f3ec),
-          onSurface: dark ? const Color(0xfff3efe7) : const Color(0xff1c1d1a),
-          onSurfaceVariant: dark
-              ? const Color(0xffb6afa3)
-              : const Color(0xff4b4e46),
-          surfaceContainerLow: dark
-              ? const Color(0xff22201c)
-              : const Color(0xfffcfbf8),
-          surfaceContainer: palette.sidebar,
-          surfaceContainerHighest: dark
-              ? const Color(0xff292621)
-              : const Color(0xfff1ede4),
-          outline: dark ? const Color(0xff454038) : const Color(0xffcfc9bc),
-          outlineVariant: dark
-              ? const Color(0xff302d27)
-              : const Color(0xffe2ddd1),
-          secondaryContainer: dark
-              ? const Color(0xff2c2924)
-              : const Color(0xffe8e3d6),
-          onSecondaryContainer: dark
-              ? const Color(0xfff3efe7)
-              : const Color(0xff1c1d1a),
-        );
-    return ThemeData(
-      useMaterial3: true,
-      colorScheme: scheme,
-      extensions: [palette],
-      fontFamily: windows ? 'Microsoft YaHei UI' : null,
-      fontFamilyFallback: windows
-          ? const ['Microsoft YaHei', 'Segoe UI']
-          : null,
-      textTheme: windows
-          ? const TextTheme(
-              headlineLarge: TextStyle(
-                fontSize: 32,
-                fontWeight: FontWeight.w500,
-                height: 1.3,
-                letterSpacing: 0,
-              ),
-              headlineMedium: TextStyle(
-                fontSize: 28,
-                fontWeight: FontWeight.w500,
-                height: 1.3,
-                letterSpacing: 0,
-              ),
-              headlineSmall: TextStyle(
-                fontSize: 24,
-                fontWeight: FontWeight.w500,
-                height: 1.35,
-                letterSpacing: 0,
-              ),
-              titleLarge: TextStyle(
-                fontSize: 22,
-                fontWeight: FontWeight.w500,
-                height: 1.4,
-                letterSpacing: 0,
-              ),
-              titleMedium: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w500,
-                height: 1.45,
-                letterSpacing: 0,
-              ),
-              titleSmall: TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w500,
-                height: 1.45,
-                letterSpacing: 0,
-              ),
-              bodyLarge: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w400,
-                height: 1.5,
-                letterSpacing: 0,
-              ),
-              bodyMedium: TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w400,
-                height: 1.5,
-                letterSpacing: 0,
-              ),
-              bodySmall: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w400,
-                height: 1.45,
-                letterSpacing: 0,
-              ),
-              labelLarge: TextStyle(
-                fontSize: 14,
-                fontWeight: FontWeight.w500,
-                height: 1.4,
-                letterSpacing: 0,
-              ),
-            )
-          : null,
-      scaffoldBackgroundColor: scheme.surface,
-      appBarTheme: AppBarTheme(
-        backgroundColor: scheme.surface,
-        foregroundColor: scheme.onSurface,
-        scrolledUnderElevation: 0,
-      ),
-      filledButtonTheme: FilledButtonThemeData(
-        style: FilledButton.styleFrom(
-          backgroundColor: palette.accentFill,
-          foregroundColor: palette.accentOn,
+    return _themeCache.putIfAbsent((brightness, windows), () {
+      final dark = brightness == Brightness.dark;
+      final palette = dark ? ResonaPalette.dark : ResonaPalette.light;
+      final scheme =
+          ColorScheme.fromSeed(
+            seedColor: const Color(0xffb54720),
+            brightness: brightness,
+          ).copyWith(
+            primary: dark ? const Color(0xffea7e55) : const Color(0xffa43c17),
+            onPrimary: const Color(0xfffcfbf8),
+            surface: dark ? const Color(0xff121110) : const Color(0xfff6f3ec),
+            onSurface: dark ? const Color(0xfff3efe7) : const Color(0xff1c1d1a),
+            onSurfaceVariant: dark
+                ? const Color(0xffb6afa3)
+                : const Color(0xff4b4e46),
+            surfaceContainerLow: dark
+                ? const Color(0xff22201c)
+                : const Color(0xfffcfbf8),
+            surfaceContainer: palette.sidebar,
+            surfaceContainerHighest: dark
+                ? const Color(0xff292621)
+                : const Color(0xfff1ede4),
+            outline: dark ? const Color(0xff454038) : const Color(0xffcfc9bc),
+            outlineVariant: dark
+                ? const Color(0xff302d27)
+                : const Color(0xffe2ddd1),
+            secondaryContainer: dark
+                ? const Color(0xff2c2924)
+                : const Color(0xffe8e3d6),
+            onSecondaryContainer: dark
+                ? const Color(0xfff3efe7)
+                : const Color(0xff1c1d1a),
+          );
+      return ThemeData(
+        useMaterial3: true,
+        colorScheme: scheme,
+        extensions: [palette],
+        fontFamily: windows ? 'Microsoft YaHei UI' : null,
+        fontFamilyFallback: windows
+            ? const ['Microsoft YaHei', 'Segoe UI']
+            : null,
+        textTheme: windows
+            ? const TextTheme(
+                headlineLarge: TextStyle(
+                  fontSize: 32,
+                  fontWeight: FontWeight.w500,
+                  height: 1.3,
+                  letterSpacing: 0,
+                ),
+                headlineMedium: TextStyle(
+                  fontSize: 28,
+                  fontWeight: FontWeight.w500,
+                  height: 1.3,
+                  letterSpacing: 0,
+                ),
+                headlineSmall: TextStyle(
+                  fontSize: 24,
+                  fontWeight: FontWeight.w500,
+                  height: 1.35,
+                  letterSpacing: 0,
+                ),
+                titleLarge: TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w500,
+                  height: 1.4,
+                  letterSpacing: 0,
+                ),
+                titleMedium: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w500,
+                  height: 1.45,
+                  letterSpacing: 0,
+                ),
+                titleSmall: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w500,
+                  height: 1.45,
+                  letterSpacing: 0,
+                ),
+                bodyLarge: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w400,
+                  height: 1.5,
+                  letterSpacing: 0,
+                ),
+                bodyMedium: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w400,
+                  height: 1.5,
+                  letterSpacing: 0,
+                ),
+                bodySmall: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w400,
+                  height: 1.45,
+                  letterSpacing: 0,
+                ),
+                labelLarge: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                  height: 1.4,
+                  letterSpacing: 0,
+                ),
+              )
+            : null,
+        scaffoldBackgroundColor: scheme.surface,
+        appBarTheme: AppBarTheme(
+          backgroundColor: scheme.surface,
+          foregroundColor: scheme.onSurface,
+          scrolledUnderElevation: 0,
         ),
-      ),
-      outlinedButtonTheme: OutlinedButtonThemeData(
-        style: OutlinedButton.styleFrom(
-          side: BorderSide(color: scheme.outlineVariant),
+        filledButtonTheme: FilledButtonThemeData(
+          style: FilledButton.styleFrom(
+            backgroundColor: palette.accentFill,
+            foregroundColor: palette.accentOn,
+          ),
+        ),
+        outlinedButtonTheme: OutlinedButtonThemeData(
+          style: OutlinedButton.styleFrom(
+            side: BorderSide(color: scheme.outlineVariant),
+            backgroundColor: scheme.surfaceContainerLow,
+          ),
+        ),
+        inputDecorationTheme: InputDecorationTheme(
+          filled: true,
+          fillColor: scheme.surfaceContainerLow,
+          border: OutlineInputBorder(
+            borderRadius: const BorderRadius.all(Radius.circular(10)),
+            borderSide: BorderSide(color: scheme.outlineVariant),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: const BorderRadius.all(Radius.circular(10)),
+            borderSide: BorderSide(color: scheme.outlineVariant),
+          ),
+        ),
+        dividerTheme: DividerThemeData(color: scheme.outlineVariant),
+        navigationRailTheme: NavigationRailThemeData(
+          backgroundColor: palette.sidebar,
+          indicatorColor: scheme.secondaryContainer,
+          selectedIconTheme: IconThemeData(color: scheme.primary),
+        ),
+        navigationBarTheme: NavigationBarThemeData(
+          backgroundColor: palette.sidebar,
+          indicatorColor: scheme.secondaryContainer,
+        ),
+        bottomSheetTheme: BottomSheetThemeData(
           backgroundColor: scheme.surfaceContainerLow,
         ),
-      ),
-      inputDecorationTheme: InputDecorationTheme(
-        filled: true,
-        fillColor: scheme.surfaceContainerLow,
-        border: OutlineInputBorder(
-          borderRadius: const BorderRadius.all(Radius.circular(10)),
-          borderSide: BorderSide(color: scheme.outlineVariant),
+        dialogTheme: DialogThemeData(
+          backgroundColor: scheme.surfaceContainerLow,
         ),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: const BorderRadius.all(Radius.circular(10)),
-          borderSide: BorderSide(color: scheme.outlineVariant),
+        chipTheme: ChipThemeData(
+          backgroundColor: scheme.surface,
+          selectedColor: scheme.secondaryContainer,
+          side: BorderSide(color: scheme.outlineVariant),
+          labelStyle: TextStyle(color: scheme.onSurface),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
         ),
-      ),
-      dividerTheme: DividerThemeData(color: scheme.outlineVariant),
-      navigationRailTheme: NavigationRailThemeData(
-        backgroundColor: palette.sidebar,
-        indicatorColor: scheme.secondaryContainer,
-        selectedIconTheme: IconThemeData(color: scheme.primary),
-      ),
-      navigationBarTheme: NavigationBarThemeData(
-        backgroundColor: palette.sidebar,
-        indicatorColor: scheme.secondaryContainer,
-      ),
-      bottomSheetTheme: BottomSheetThemeData(
-        backgroundColor: scheme.surfaceContainerLow,
-      ),
-      dialogTheme: DialogThemeData(
-        backgroundColor: scheme.surfaceContainerLow,
-      ),
-      chipTheme: ChipThemeData(
-        backgroundColor: scheme.surface,
-        selectedColor: scheme.secondaryContainer,
-        side: BorderSide(color: scheme.outlineVariant),
-        labelStyle: TextStyle(color: scheme.onSurface),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
-      ),
-    );
+      );
+    });
   }
 
   ThemeMode get themeMode => switch (controller.themePreference) {
@@ -311,17 +315,20 @@ class ResonaApp extends StatelessWidget {
   };
 
   @override
-  Widget build(BuildContext context) => AnimatedBuilder(
-    animation: Listenable.merge([controller, desktopIntegration]),
-    builder: (context, _) => MaterialApp(
+  Widget build(BuildContext context) => ValueListenableBuilder<String>(
+    valueListenable: controller.themeListenable,
+    builder: (context, _, _) => MaterialApp(
       title: 'Resona',
       debugShowCheckedModeBanner: false,
       theme: theme(Brightness.light),
       darkTheme: theme(Brightness.dark),
       themeMode: themeMode,
-      home: MusicPage(
-        controller: controller,
-        desktopIntegration: desktopIntegration,
+      home: AnimatedBuilder(
+        animation: Listenable.merge([controller, desktopIntegration]),
+        builder: (context, _) => MusicPage(
+          controller: controller,
+          desktopIntegration: desktopIntegration,
+        ),
       ),
     ),
   );
@@ -2341,7 +2348,9 @@ class _DesktopPlayerState extends State<DesktopPlayer> {
                           value: c.volume,
                           semanticFormatterCallback: (value) =>
                               '音量 ${(value * 100).round()}%',
-                          onChanged: c.setVolume,
+                          onChanged: (value) =>
+                              unawaited(c.setVolume(value, persist: false)),
+                          onChangeEnd: (_) => unawaited(c.savePlaybackState()),
                         ),
                       ),
                     ),
@@ -2569,10 +2578,15 @@ class _DesktopPlayerState extends State<DesktopPlayer> {
                                 semanticFormatterCallback: (value) =>
                                     '${clock(Duration(milliseconds: value.round()))} / ${clock(c.duration)}',
                                 onChanged: canSeek
-                                    ? (value) => c.seek(value / 1000)
+                                    ? (value) => unawaited(
+                                        c.seek(value / 1000, persist: false),
+                                      )
                                     : null,
                                 onChangeStart: canSeek
                                     ? (_) => progressFocus.requestFocus()
+                                    : null,
+                                onChangeEnd: canSeek
+                                    ? (_) => unawaited(c.savePlaybackState())
                                     : null,
                               ),
                             ),
@@ -2841,6 +2855,12 @@ class _ArtistAvatarState extends State<ArtistAvatar> {
               return Image.memory(
                 snapshot.data!,
                 fit: BoxFit.cover,
+                cacheWidth: (48 * MediaQuery.devicePixelRatioOf(context))
+                    .round()
+                    .clamp(1, 2048),
+                cacheHeight: (48 * MediaQuery.devicePixelRatioOf(context))
+                    .round()
+                    .clamp(1, 2048),
                 errorBuilder: (_, _, _) => placeholder,
               );
             },
@@ -2907,9 +2927,16 @@ class _CoverState extends State<Cover> {
               child: Icon(Icons.music_note_outlined, size: widget.size * .4),
             );
             if (!snapshot.hasData || snapshot.data!.isEmpty) return placeholder;
+            final cachePx = widget.size.isFinite
+                ? (widget.size * MediaQuery.devicePixelRatioOf(context))
+                      .round()
+                      .clamp(1, 2048)
+                : null;
             return Image.memory(
               snapshot.data!,
               fit: BoxFit.cover,
+              cacheWidth: cachePx,
+              cacheHeight: cachePx,
               errorBuilder: (_, _, _) => placeholder,
             );
           },
@@ -3169,7 +3196,12 @@ Future<void> showPlayer(
                 max: max > 0 ? max : 1,
                 semanticFormatterCallback: (value) =>
                     clock(Duration(seconds: value.round())),
-                onChanged: max > 0 ? (value) => c.seek(value) : null,
+                onChanged: max > 0
+                    ? (value) => unawaited(c.seek(value, persist: false))
+                    : null,
+                onChangeEnd: max > 0
+                    ? (_) => unawaited(c.savePlaybackState())
+                    : null,
               ),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,

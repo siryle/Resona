@@ -470,13 +470,6 @@ final class LibraryModel: ObservableObject {
         return nil
     }
 
-    func scan() async {
-        do {
-            _ = try await request("jobs/scan", method: "POST", body: Data("{}".utf8))
-            error = "扫描已开始。完成后下拉刷新音乐库即可查看新音乐。"
-        } catch { self.error = error.localizedDescription }
-    }
-
     func logout() async {
         defer { clearSession() }
         do {

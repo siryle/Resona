@@ -136,6 +136,52 @@ func taggedLyrics(tags map[string]string) string {
 	return ""
 }
 
+func isLyricsTagKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	switch lower {
+	case "lyrics", "unsyncedlyrics", "unsynced lyrics", "syncedlyrics", "synced lyrics", "uslt", "sylt":
+		return true
+	}
+	return strings.HasPrefix(lower, "lyrics-") || strings.HasPrefix(lower, "lyrics:") || strings.HasPrefix(lower, "unsyncedlyrics-")
+}
+
+// probeLyricsAliasKeys returns non-canonical lyrics tag keys present in container or audio stream tags
+// so embedTrackLyrics can strip stale duplicates when replacing lyrics.
+func probeLyricsAliasKeys(ctx context.Context, path string) []string {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", path).Output()
+	if err != nil {
+		return nil
+	}
+	var p probeResult
+	if json.Unmarshal(out, &p) != nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var keys []string
+	collect := func(tags map[string]string) {
+		for k := range tags {
+			lower := strings.ToLower(strings.TrimSpace(k))
+			if lower == "lyrics" || !isLyricsTagKey(k) {
+				continue
+			}
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				keys = append(keys, k)
+			}
+		}
+	}
+	collect(p.Format.Tags)
+	for _, stream := range p.Streams {
+		if stream.Type == "audio" {
+			collect(stream.Tags)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 type recording struct {
 	ID     string `json:"id"`
 	Title  string `json:"title"`

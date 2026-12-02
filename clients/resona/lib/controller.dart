@@ -120,6 +120,9 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
   File? _stateFile;
   File? _prefsFile;
   String themePreference = 'system';
+  final ValueNotifier<String> themeListenable = ValueNotifier('system');
+  final ValueNotifier<Duration> positionListenable = ValueNotifier(Duration.zero);
+  DateTime? _lastPositionNotify;
   bool _restoringPlayback = false;
   bool _needsPlaybackOpen = false;
   Duration _savedPosition = Duration.zero;
@@ -165,14 +168,17 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
 
   Session? get session => api?.session;
   bool get authenticated => session?.token.isNotEmpty == true;
-  String get filterTitle => artist.isNotEmpty
-      ? artist
-      : album.isNotEmpty
-      ? '专辑歌曲'
-      : section;
   @override
   void notifyListeners() {
-    if (!_disposed) super.notifyListeners();
+    if (!_disposed) {
+      if (positionListenable.value != position) {
+        positionListenable.value = position;
+      }
+      if (themeListenable.value != themePreference) {
+        themeListenable.value = themePreference;
+      }
+      super.notifyListeners();
+    }
   }
 
   Future<void> initialize() async {
@@ -299,6 +305,7 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
         if (mode is String &&
             (mode == 'light' || mode == 'dark' || mode == 'system')) {
           themePreference = mode;
+          themeListenable.value = mode;
           notifyListeners();
         }
       }
@@ -311,6 +318,7 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
     if (mode != 'light' && mode != 'dark' && mode != 'system') return;
     if (themePreference == mode) return;
     themePreference = mode;
+    themeListenable.value = mode;
     notifyListeners();
     try {
       final file = _prefsFile ??
@@ -467,6 +475,7 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
       ++_request;
       ++_playRequest;
       await _playWork;
+      await _stopDlnaCasting();
       await _player?.stop();
       await relay?.close();
       final oldCache = cache;
@@ -712,6 +721,7 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
       instance.stream.playing.listen((value) {
         if (isCastingDlna) return;
         playing = value;
+        _lastPositionNotify = null;
         if (!value && !busy && !opening && !_needsPlaybackOpen) {
           unawaited(savePlaybackState());
         }
@@ -720,10 +730,17 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
       instance.stream.position.listen((value) {
         if (isCastingDlna || busy || opening || _needsPlaybackOpen) return;
         position = value;
+        positionListenable.value = value;
         if ((position - _savedPosition).abs() >= const Duration(seconds: 5)) {
           unawaited(savePlaybackState());
         }
-        notifyListeners();
+        final now = DateTime.now();
+        if (_lastPositionNotify == null ||
+            now.difference(_lastPositionNotify!) >=
+                const Duration(milliseconds: 500)) {
+          _lastPositionNotify = now;
+          notifyListeners();
+        }
       }),
       instance.stream.duration.listen((value) {
         if (isCastingDlna || opening || _needsPlaybackOpen) return;
@@ -908,22 +925,29 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
     return true;
   }
 
+  Future<void> _stopDlnaCasting() async {
+    _dlnaManualStop = true;
+    _stopDlnaPolling();
+    final previous = activeDlnaDevice;
+    activeDlnaDevice = null;
+    _lastDlnaState = '';
+    _dlnaActiveTrackId = null;
+    if (previous != null) {
+      await dlnaClient.stop(previous).catchError((Object _) {});
+    }
+    await _dlnaRelay?.close();
+    _dlnaRelay = null;
+  }
+
   Future<void> selectDlnaDevice(DlnaDevice? device) async {
     dlnaError = null;
     if (device == null) {
-      final previous = activeDlnaDevice;
       final resumeTrack = current;
       final resumePosition = position;
       final shouldResume = playing;
-      _dlnaManualStop = true;
-      _stopDlnaPolling();
-      activeDlnaDevice = null;
-      _lastDlnaState = '';
-      _dlnaActiveTrackId = null;
+      final stopWork = _stopDlnaCasting();
       notifyListeners();
-      if (previous != null) {
-        await dlnaClient.stop(previous).catchError((Object _) {});
-      }
+      await stopWork;
       if (resumeTrack != null) {
         if (shouldResume) {
           await play(resumeTrack, replaceQueue: false, startPosition: resumePosition);
@@ -932,6 +956,8 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
           _needsPlaybackOpen = true;
           notifyListeners();
         }
+      } else {
+        notifyListeners();
       }
       return;
     }
@@ -1092,6 +1118,10 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
       if (offline && !local) {
         throw const APIException('此歌曲尚未缓存，请连接服务器后播放。');
       }
+      if (local) {
+        unawaited(cache!.touch(track));
+      }
+      _lastPositionNotify = null;
       final nextDuration = Duration(
         milliseconds: (track.duration * 1000).round(),
       );
@@ -1284,6 +1314,16 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
     );
   }
 
+  Future<void> pausePlayback() async {
+    if (current == null || opening || !playing) return;
+    await toggle();
+  }
+
+  Future<void> resumePlayback() async {
+    if (current == null || opening || playing) return;
+    await toggle();
+  }
+
   Future<void> toggle() async {
     if (current == null) return;
     if (_needsPlaybackOpen) {
@@ -1325,11 +1365,13 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
     await savePlaybackState();
   }
 
-  Future<void> seek(double seconds) async {
+  Future<void> seek(double seconds, {bool persist = true}) async {
     final previous = position;
+    _lastPositionNotify = null;
     position = Duration(
       milliseconds: (seconds * 1000).round().clamp(0, duration.inMilliseconds),
     );
+    positionListenable.value = position;
     if (!_needsPlaybackOpen) {
       if (activeDlnaDevice != null) {
         ++_dlnaPollGeneration;
@@ -1338,6 +1380,7 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
           await dlnaClient.seek(activeDlnaDevice!, position);
         } catch (e) {
           position = previous;
+          positionListenable.value = previous;
           dlnaError = e is APIException ? e.message : 'DLNA 控制失败，请检查设备连接。';
           error = dlnaError;
           notifyListeners();
@@ -1349,7 +1392,7 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
         await player.seek(position);
       }
     }
-    await savePlaybackState();
+    if (persist) await savePlaybackState();
     notifyListeners();
   }
 
@@ -1517,6 +1560,8 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
     try {
       ++_playRequest;
+      await _playWork;
+      await _stopDlnaCasting();
       await _player?.stop();
       current = null;
       cache = null;
@@ -1549,17 +1594,10 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
         : Session(session!.server, session!.username, '');
     try {
       if (!revoke) await savePlaybackState();
-      _dlnaManualStop = true;
-      _stopDlnaPolling();
       await _playWork;
-      if (activeDlnaDevice != null) {
-        await dlnaClient.stop(activeDlnaDevice!).catchError((Object _) {});
-        activeDlnaDevice = null;
-      }
+      await _stopDlnaCasting();
       await _player?.stop();
       await relay?.close();
-      await _dlnaRelay?.close();
-      _dlnaRelay = null;
       final activeCache = cache;
       cache = null;
       await activeCache?.stop();
@@ -1643,7 +1681,7 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  Future<void> setVolume(double value) async {
+  Future<void> setVolume(double value, {bool persist = true}) async {
     volume = value;
     if (activeDlnaDevice != null) {
       try {
@@ -1655,7 +1693,7 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
     } else {
       await _player?.setVolume(value * 100);
     }
-    await savePlaybackState();
+    if (persist) await savePlaybackState();
     notifyListeners();
   }
 
@@ -1730,6 +1768,8 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
     unawaited(relay?.close());
     unawaited(cache?.stop());
     api?.close();
+    themeListenable.dispose();
+    positionListenable.dispose();
     super.dispose();
   }
 }

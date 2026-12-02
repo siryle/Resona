@@ -28,9 +28,12 @@ type LogEntry struct {
 	Message  string    `json:"message"`
 }
 
+const logTrimSlack = 256
+
 type LogBook struct {
 	mu      sync.Mutex
 	path    string
+	file    *os.File
 	entries []LogEntry
 	secrets []string
 }
@@ -40,7 +43,7 @@ var logBotToken = regexp.MustCompile(`[0-9]{5,}:[A-Za-z0-9_-]{20,}`)
 var logURL = regexp.MustCompile(`https?://[^\s"<>]+`)
 
 func openLogBook(dir string) (*LogBook, error) {
-	book := &LogBook{path: filepath.Join(dir, "runtime.log"), entries: []LogEntry{}}
+	book := &LogBook{path: filepath.Join(dir, "runtime.log"), entries: make([]LogEntry, 0, maxLogEntries+logTrimSlack)}
 	for _, path := range []string{book.path + ".1", book.path} {
 		f, err := os.Open(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -69,7 +72,15 @@ func openLogBook(dir string) (*LogBook, error) {
 
 func (b *LogBook) trim() {
 	if len(b.entries) > maxLogEntries {
-		b.entries = append([]LogEntry{}, b.entries[len(b.entries)-maxLogEntries:]...)
+		dropped := len(b.entries) - maxLogEntries
+		// Compact to the front only periodically to avoid 144 KiB copies per log line.
+		if cap(b.entries)-dropped > maxLogEntries {
+			b.entries = b.entries[dropped:]
+		} else {
+			compact := make([]LogEntry, maxLogEntries, maxLogEntries+logTrimSlack)
+			copy(compact, b.entries[dropped:])
+			b.entries = compact
+		}
 	}
 }
 
@@ -116,27 +127,48 @@ func (b *LogBook) append(entry LogEntry) (LogEntry, error) {
 	b.entries = append(b.entries, entry)
 	b.trim()
 	if info, err := os.Stat(b.path); err == nil && info.Size() >= maxLogFileSize {
+		if b.file != nil {
+			_ = b.file.Close()
+			b.file = nil
+		}
 		if err := os.Rename(b.path, b.path+".1"); err != nil {
 			return entry, err
 		}
 	}
-	f, err := os.OpenFile(b.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-	if err != nil {
-		return entry, err
+	if b.file == nil {
+		f, err := os.OpenFile(b.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		if err != nil {
+			return entry, err
+		}
+		b.file = f
 	}
-	err = json.NewEncoder(f).Encode(entry)
-	return entry, errors.Join(err, f.Close())
+	return entry, json.NewEncoder(b.file).Encode(entry)
+}
+
+func (b *LogBook) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.file == nil {
+		return nil
+	}
+	err := b.file.Close()
+	b.file = nil
+	return err
 }
 
 func (b *LogBook) clear() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.file != nil {
+		_ = b.file.Close()
+		b.file = nil
+	}
 	for _, path := range []string{b.path + ".1", b.path} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
-	b.entries = []LogEntry{}
+	b.entries = make([]LogEntry, 0, maxLogEntries+logTrimSlack)
 	return nil
 }
 

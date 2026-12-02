@@ -87,14 +87,54 @@ func newDLNAManager(s *Server) *dlnaManager {
 	m := &dlnaManager{
 		server:       s,
 		settingsPath: filepath.Join(s.config.DataDir, "dlna.json"),
-		httpClient: &http.Client{
-			Timeout: 5 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+		devices:      map[string]DLNADevice{},
+		tickets:      map[string]dlnaTicket{},
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		var ips []netip.Addr
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if !isAllowedDLNAAddr(ip, m.allowLoopback) {
+				return nil, errors.New("仅允许访问局域网内的 DLNA 设备地址")
+			}
+			ips = []netip.Addr{ip}
+		} else {
+			addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil || len(addrs) == 0 {
+				return nil, errors.New("无法解析 DLNA 设备地址")
+			}
+			for _, ip := range addrs {
+				if !isAllowedDLNAAddr(ip, m.allowLoopback) {
+					return nil, errors.New("仅允许访问局域网内的 DLNA 设备地址")
+				}
+				ips = append(ips, ip)
+			}
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		if lastErr == nil {
+			lastErr = errors.New("无法连接 DLNA 设备")
+		}
+		return nil, lastErr
+	}
+	m.httpClient = &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
-		devices: map[string]DLNADevice{},
-		tickets: map[string]dlnaTicket{},
 	}
 	if data, err := os.ReadFile(m.settingsPath); err == nil {
 		var parsed dlnaSettings
@@ -133,7 +173,9 @@ func isAllowedDLNAAddr(addr netip.Addr, allowLoopback bool) bool {
 	if !addr.IsValid() || addr.IsUnspecified() || addr.IsMulticast() {
 		return false
 	}
-	if addr == netip.MustParseAddr("169.254.169.254") {
+	if addr == netip.MustParseAddr("169.254.169.254") ||
+		addr == netip.MustParseAddr("169.254.170.2") ||
+		addr == netip.MustParseAddr("fd00:ec2::254") {
 		return false
 	}
 	if addr.IsLoopback() {
@@ -218,7 +260,11 @@ func resolveUPnPURL(base *url.URL, raw string) string {
 	return base.ResolveReference(ref).String()
 }
 
-func findDLNARenderer(ctx context.Context, dev upnpDeviceXML, base *url.URL, location string, allowLoopback bool) (DLNADevice, bool) {
+func sameDLNAHost(candidate, locURL *url.URL) bool {
+	return candidate != nil && locURL != nil && strings.EqualFold(candidate.Hostname(), locURL.Hostname())
+}
+
+func findDLNARenderer(ctx context.Context, dev upnpDeviceXML, base, locURL *url.URL, location string, allowLoopback bool) (DLNADevice, bool) {
 	var avControl, rcControl string
 	for _, svc := range dev.Services {
 		st := strings.TrimSpace(svc.ServiceType)
@@ -228,12 +274,12 @@ func findDLNARenderer(ctx context.Context, dev upnpDeviceXML, base *url.URL, loc
 		}
 		if strings.HasPrefix(st, "urn:schemas-upnp-org:service:AVTransport:") && avControl == "" {
 			resolved := resolveUPnPURL(base, cu)
-			if _, err := validateDLNAURL(ctx, resolved, allowLoopback); err == nil {
+			if parsed, err := validateDLNAURL(ctx, resolved, allowLoopback); err == nil && sameDLNAHost(parsed, locURL) {
 				avControl = resolved
 			}
 		} else if strings.HasPrefix(st, "urn:schemas-upnp-org:service:RenderingControl:") && rcControl == "" {
 			resolved := resolveUPnPURL(base, cu)
-			if _, err := validateDLNAURL(ctx, resolved, allowLoopback); err == nil {
+			if parsed, err := validateDLNAURL(ctx, resolved, allowLoopback); err == nil && sameDLNAHost(parsed, locURL) {
 				rcControl = resolved
 			}
 		}
@@ -258,7 +304,7 @@ func findDLNARenderer(ctx context.Context, dev upnpDeviceXML, base *url.URL, loc
 		}, true
 	}
 	for _, child := range dev.Devices {
-		if found, ok := findDLNARenderer(ctx, child, base, location, allowLoopback); ok {
+		if found, ok := findDLNARenderer(ctx, child, base, locURL, location, allowLoopback); ok {
 			return found, true
 		}
 	}
@@ -276,11 +322,11 @@ func parseUPnPDeviceXML(ctx context.Context, location string, body []byte, allow
 	}
 	base := locURL
 	if rawBase := strings.TrimSpace(root.URLBase); rawBase != "" {
-		if candidate, err := validateDLNAURL(ctx, rawBase, allowLoopback); err == nil {
+		if candidate, err := validateDLNAURL(ctx, rawBase, allowLoopback); err == nil && sameDLNAHost(candidate, locURL) {
 			base = candidate
 		}
 	}
-	dev, ok := findDLNARenderer(ctx, root.Device, base, location, allowLoopback)
+	dev, ok := findDLNARenderer(ctx, root.Device, base, locURL, location, allowLoopback)
 	if !ok {
 		return DLNADevice{}, errors.New("该设备未提供 AVTransport 音频投屏服务")
 	}
@@ -336,10 +382,12 @@ func discoverSSDP(ctx context.Context, wait time.Duration) []string {
 		deadline = ctxDeadline
 	}
 	_ = conn.SetReadDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
+	defer stop()
 	seen := map[string]struct{}{}
 	var out []string
 	buf := make([]byte, 8192)
-	for time.Now().Before(deadline) {
+	for time.Now().Before(deadline) && len(out) < 64 {
 		n, _, err := conn.ReadFrom(buf)
 		if err != nil {
 			break
@@ -402,6 +450,19 @@ func (m *dlnaManager) discover(ctx context.Context, ssdpWait time.Duration) []DL
 	wg.Wait()
 
 	m.mu.Lock()
+	previous := m.devices
+	if d, ok := previous[m.activeUDN]; ok && m.activeUDN != "" {
+		if _, present := found[m.activeUDN]; !present {
+			found[m.activeUDN] = d
+		}
+	}
+	for _, d := range previous {
+		if manualSet[d.Location] {
+			if _, present := found[d.UDN]; !present {
+				found[d.UDN] = d
+			}
+		}
+	}
 	m.devices = found
 	m.scanned = true
 	list := sortedDLNADevicesLocked(m.devices)

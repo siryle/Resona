@@ -197,6 +197,46 @@ struct DLNATests {
         player.stop()
         try await Task.sleep(nanoseconds: 1_500_000_000)
         check(!player.isCastingDLNA && !player.playing && player.current == nil && engine.rate == 0, "Stopping invalidates pending cast work")
+        check(DLNAClient.isAllowedHost("192.168.1.50") && DLNAClient.isAllowedHost("127.0.0.1"), "DLNA must allow LAN/loopback hosts")
+        check(!DLNAClient.isAllowedHost("8.8.8.8") && !DLNAClient.isAllowedHost("169.254.169.254") && !DLNAClient.isAllowedHost("169.254.170.2") && !DLNAClient.isAllowedHost("fd00:ec2::254"),
+              "DLNA must reject public IPs and cloud metadata addresses")
+        let ssrfXML = Data("""
+        <?xml version="1.0"?>
+        <root xmlns="urn:schemas-upnp-org:device-1-0">
+          <URLBase>http://127.0.0.2:8080/</URLBase>
+          <device>
+            <friendlyName>Poison</friendlyName>
+            <serviceList>
+              <service>
+                <serviceType>\(DLNAClient.transportService)</serviceType>
+                <controlURL>/ctrl</controlURL>
+              </service>
+            </serviceList>
+          </device>
+        </root>
+        """.utf8)
+        do {
+            _ = try DLNAClient.parseDevice(ssrfXML, location: base.appendingPathComponent("desc.xml"))
+            fatalError("Cross-host URLBase must be rejected")
+        } catch {}
+        let badCtrlXML = Data("""
+        <?xml version="1.0"?>
+        <root xmlns="urn:schemas-upnp-org:device-1-0">
+          <device>
+            <friendlyName>PoisonCtrl</friendlyName>
+            <serviceList>
+              <service>
+                <serviceType>\(DLNAClient.transportService)</serviceType>
+                <controlURL>http://127.0.0.2:8080/ctrl</controlURL>
+              </service>
+            </serviceList>
+          </device>
+        </root>
+        """.utf8)
+        do {
+            _ = try DLNAClient.parseDevice(badCtrlXML, location: base.appendingPathComponent("desc.xml"))
+            fatalError("Cross-host controlURL must be rejected")
+        } catch {}
         print("PASS: Apple multicast/unicast SSDP, automatic renderer discovery, direct-media validation and redirect relay, credential isolation, ranges/HEAD, casting controls, queue repeat and playback handoff")
     }
 

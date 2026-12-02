@@ -510,4 +510,60 @@ void main() {
       }
     },
   );
+
+  test('json API turns HTML error and malformed payloads into APIException', () async {
+    final htmlServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    var status = 502;
+    htmlServer.listen((request) async {
+      request.response.statusCode = status;
+      request.response.headers.contentType = ContentType.html;
+      request.response.write('<html><body>Bad Gateway</body></html>');
+      await request.response.close();
+    });
+    final htmlAPI = ResonaAPI(
+      Session(
+        serverAddress('http://127.0.0.1:${htmlServer.port}'),
+        'user',
+        'token',
+      ),
+    );
+    try {
+      await expectLater(
+        htmlAPI.json('GET', 'tracks'),
+        throwsA(isA<APIException>().having((e) => e.status, 'status', 502)),
+      );
+      status = 200;
+      await expectLater(
+        htmlAPI.json('GET', 'tracks'),
+        throwsA(isA<APIException>().having((e) => e.status, 'status', 200)),
+      );
+    } finally {
+      htmlAPI.close();
+      await htmlServer.close(force: true);
+    }
+  });
+
+  test('playback cache LRU evicts oldest unpinned tracks and preserves downloads', () async {
+    final limit = audio.length * 2 + 4096;
+    final bounded = PlaybackCache(directory, session, maxCacheBytes: limit);
+    await bounded.load();
+    final tPinned = Track({...track.json, 'id': 'lru-pinned'});
+    final tMid = Track({...track.json, 'id': 'lru-mid'});
+    final tNew = Track({...track.json, 'id': 'lru-new'});
+
+    await bounded.save(api, tPinned);
+    await bounded.pin(tPinned);
+    await bounded.save(api, tMid);
+    await bounded.touch(tPinned);
+    await bounded.audio(tMid).setLastModified(
+      DateTime.now().subtract(const Duration(minutes: 5)),
+    );
+    await bounded.save(api, tNew);
+
+    expect(bounded.contains(tPinned), isTrue);
+    expect(bounded.contains(tNew), isTrue);
+    expect(bounded.contains(tMid), isFalse);
+    expect(bounded.size, lessThanOrEqualTo(limit));
+    await bounded.stop();
+  });
 }
