@@ -19,7 +19,7 @@ Track song(String id) => Track({
 
 class SeekController extends MusicController {
   @override
-  Future<void> seek(double seconds) async {
+  Future<void> seek(double seconds, {bool persist = true}) async {
     position = Duration(
       milliseconds: (seconds * 1000).round().clamp(0, duration.inMilliseconds),
     );
