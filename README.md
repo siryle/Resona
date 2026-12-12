@@ -6,6 +6,18 @@ Resona 是一个自托管音乐库：Go 服务端负责本地音乐的识别、�
 
 ![Resona](docs/brand/resona-brand.png)
 
+## 预览
+
+| Web 概览 | Web 入库与播放 |
+| :---: | :---: |
+| ![Web 概览](docs/screenshots/web-overview.png) | ![Web 入库与播放](docs/screenshots/web-library.png) |
+
+| Web 首次设置 | iOS 登录 |
+| :---: | :---: |
+| ![Web 首次设置](docs/screenshots/web-setup.png) | ![iOS 登录](docs/screenshots/ios-login.png) |
+
+<img src="docs/screenshots/web-mobile.png" width="360" alt="Web 移动端">
+
 ## 已实现
 
 - 首次访问 Web 设置管理员密码。启动日志中的一次性初始化码需要一并填写。之后通过用户名和密码登录。部署无需设置密码，也没有默认密码。
