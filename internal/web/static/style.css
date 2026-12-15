@@ -346,12 +346,14 @@ select {
   height: clamp(280px, 53dvh, 570px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: thin;
-  scrollbar-color: var(--scroll-thumb) transparent;
+  scrollbar-width: none;
   padding: 35% 12px;
   scroll-padding: 40px;
   -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 16%, black 82%, transparent 100%);
   mask-image: linear-gradient(to bottom, transparent 0%, black 16%, black 82%, transparent 100%);
+}
+.listening-lyrics::-webkit-scrollbar {
+  display: none;
 }
 .lyric-line {
   width: 100%;

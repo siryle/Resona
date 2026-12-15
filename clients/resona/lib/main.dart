@@ -3320,81 +3320,89 @@ class _LyricViewState extends State<LyricView> {
           line.seconds != null &&
           line.seconds! <= widget.position.inMilliseconds / 1000,
     );
-    if (widget.desktop) {
-      if (active != shown) {
-        shown = active;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || active < 0 || active >= keys.length) return;
-          final target = keys[active].currentContext;
-          if (target == null) return;
-          Scrollable.ensureVisible(
-            target,
-            alignment: .5,
-            duration: MediaQuery.disableAnimationsOf(context)
-                ? Duration.zero
-                : const Duration(milliseconds: 280),
-            curve: Curves.easeOutCubic,
-          );
-        });
-      }
-      return SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(vertical: 80),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            for (var i = 0; i < lines.length; i++)
-              Padding(
-                key: keys[i],
-                padding: const EdgeInsets.symmetric(vertical: 14),
-                child: TextButton(
-                  style: TextButton.styleFrom(
-                    alignment: Alignment.centerLeft,
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    foregroundColor: active == i
-                        ? scheme.onSurface
-                        : scheme.onSurfaceVariant,
-                    disabledForegroundColor: scheme.onSurfaceVariant,
-                    textStyle: TextStyle(
-                      fontFamily: Theme.of(
-                        context,
-                      ).textTheme.bodyLarge?.fontFamily,
-                      fontFamilyFallback: Theme.of(
-                        context,
-                      ).textTheme.bodyLarge?.fontFamilyFallback,
-                      fontSize: 22,
-                      height: 1.5,
-                      fontWeight: active == i
-                          ? FontWeight.w600
-                          : FontWeight.w400,
-                    ),
-                  ),
-                  onPressed: lines[i].seconds == null
-                      ? null
-                      : () => widget.seek(
-                          lines[i].seconds!.clamp(0, double.infinity),
-                        ),
-                  child: Text(lines[i].text),
-                ),
-              ),
-          ],
-        ),
-      );
+    if (widget.desktop && active != shown) {
+      shown = active;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || active < 0 || active >= keys.length) return;
+        final target = keys[active].currentContext;
+        if (target == null) return;
+        Scrollable.ensureVisible(
+          target,
+          alignment: .5,
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 280),
+          curve: Curves.easeOutCubic,
+        );
+      });
     }
-    return ListView.builder(
-      itemCount: lines.length,
-      itemBuilder: (context, i) => ListTile(
-        title: Text(
-          lines[i].text,
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            fontWeight: active == i ? FontWeight.w700 : FontWeight.normal,
-            color: active == i ? Theme.of(context).colorScheme.primary : null,
-          ),
-        ),
-        onTap: lines[i].seconds == null
-            ? null
-            : () => widget.seek(lines[i].seconds!.clamp(0, double.infinity)),
-      ),
+    return ScrollConfiguration(
+      behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+      child: widget.desktop
+          ? SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(vertical: 80),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var i = 0; i < lines.length; i++)
+                    Padding(
+                      key: keys[i],
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      child: TextButton(
+                        style: TextButton.styleFrom(
+                          alignment: Alignment.centerLeft,
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          foregroundColor: active == i
+                              ? scheme.onSurface
+                              : scheme.onSurfaceVariant,
+                          disabledForegroundColor: scheme.onSurfaceVariant,
+                          textStyle: TextStyle(
+                            fontFamily: Theme.of(
+                              context,
+                            ).textTheme.bodyLarge?.fontFamily,
+                            fontFamilyFallback: Theme.of(
+                              context,
+                            ).textTheme.bodyLarge?.fontFamilyFallback,
+                            fontSize: 22,
+                            height: 1.5,
+                            fontWeight: active == i
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                          ),
+                        ),
+                        onPressed: lines[i].seconds == null
+                            ? null
+                            : () => widget.seek(
+                                lines[i].seconds!.clamp(0, double.infinity),
+                              ),
+                        child: Text(lines[i].text),
+                      ),
+                    ),
+                ],
+              ),
+            )
+          : ListView.builder(
+              itemCount: lines.length,
+              itemBuilder: (context, i) => ListTile(
+                title: Text(
+                  lines[i].text,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontWeight: active == i
+                        ? FontWeight.w700
+                        : FontWeight.normal,
+                    color: active == i
+                        ? Theme.of(context).colorScheme.primary
+                        : null,
+                  ),
+                ),
+                onTap: lines[i].seconds == null
+                    ? null
+                    : () => widget.seek(
+                        lines[i].seconds!.clamp(0, double.infinity),
+                      ),
+              ),
+            ),
     );
   }
 }

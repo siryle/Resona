@@ -1122,7 +1122,7 @@ struct NowPlayingLyricsView: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView {
+            ScrollView(showsIndicators: false) {
                 VStack(alignment: .center, spacing: 22) {
                     if lyrics.isEmpty {
                         Text(plainLyrics.isEmpty ? "纯粹聆听，也是共鸣。\n暂无歌词" : plainLyrics)
@@ -1139,6 +1139,7 @@ struct NowPlayingLyricsView: View {
                     }
                 }.frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 30)
             }
+            .scrollIndicators(.hidden)
             .contentShape(Rectangle())
             .onTapGesture(perform: onTap)
             .accessibilityAction(named: Text("返回唱片")) { onTap() }

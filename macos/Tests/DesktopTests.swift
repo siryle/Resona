@@ -663,7 +663,28 @@ struct DesktopTests {
         assert(player.expanded, "Clicking the playback artwork must open the listening page")
         clickArtwork()
         assert(!player.expanded, "Clicking the playback artwork again must restore the library")
+        let savedLyrics = player.lyrics
+        let savedPosition = player.position
+        let timedLyrics = (0..<40).map { index -> String in
+            let ms = index * 250
+            return String(format: "[00:%02d.%02d]Lyric line %d", ms / 1000, (ms % 1000) / 10, index)
+        }.joined(separator: "\n")
+        player.lyrics = Lyrics.parse(timedLyrics)
+        player.position = 6
         player.expanded = true
+        settle()
+        func collectScrollViews(_ view: NSView) -> [NSScrollView] {
+            var found: [NSScrollView] = []
+            if let scrollView = view as? NSScrollView { found.append(scrollView) }
+            for child in view.subviews { found.append(contentsOf: collectScrollViews(child)) }
+            return found
+        }
+        let listeningScrollViews = collectScrollViews(main.contentView!)
+        assert(!listeningScrollViews.isEmpty, "Listening view must render a scroll view for lyrics")
+        assert(listeningScrollViews.allSatisfy { !$0.hasVerticalScroller && !$0.hasHorizontalScroller },
+               "Listening lyrics scroll view must hide scrollbars during playback")
+        player.lyrics = savedLyrics
+        player.position = savedPosition
         settle()
         let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                                       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: main.windowNumber,

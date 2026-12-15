@@ -588,7 +588,7 @@ struct ListeningView: View {
                     }.frame(maxWidth: .infinity)
                 }
                 ScrollViewReader { proxy in
-                    ScrollView {
+                    ScrollView(showsIndicators: false) {
                         VStack(alignment: .leading, spacing: 26) {
                             if player.lyrics.isEmpty {
                                 Text(player.plainLyrics.isEmpty ? "纯粹聆听，也是共鸣。\n暂无歌词" : player.plainLyrics).font(.title3).foregroundStyle(Theme.muted).lineSpacing(12)
@@ -601,6 +601,7 @@ struct ListeningView: View {
                             }
                         }.padding(.vertical, 100).frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .scrollIndicators(.hidden)
                     .task(id: player.lyrics) {
                         await Task.yield()
                         if let value = active { proxy.scrollTo(value, anchor: .center) }

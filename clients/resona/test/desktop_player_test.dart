@@ -310,4 +310,62 @@ void main() {
     expect(find.textContaining('暂无歌词'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'lyrics views hide scrollbars on desktop while keeping auto-scroll',
+    (tester) async {
+      tester.view.physicalSize = const Size(600, 500);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final text = List.generate(
+        40,
+        (i) =>
+            '[00:${i.toString().padLeft(2, '0')}]Line $i with a long lyric that wraps onto multiple lines',
+      ).join('\n');
+      for (final desktop in [true, false]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: LyricView(
+                text: text,
+                position: const Duration(seconds: 25),
+                seek: (_) {},
+                desktop: desktop,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: find.byType(LyricView),
+            matching: find.byType(Scrollbar),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: find.byType(LyricView),
+            matching: find.byType(RawScrollbar),
+          ),
+          findsNothing,
+        );
+        if (desktop) {
+          expect(
+            tester
+                .getCenter(
+                  find.text(
+                    'Line 25 with a long lyric that wraps onto multiple lines',
+                  ),
+                )
+                .dy,
+            inInclusiveRange(150.0, 350.0),
+          );
+        }
+        expect(tester.takeException(), isNull);
+      }
+    },
+    variant: TargetPlatformVariant({TargetPlatform.windows}),
+  );
 }

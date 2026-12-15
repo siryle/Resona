@@ -245,6 +245,16 @@ async function testWebAppBoot() {
   assert.equal(indexHtml.includes('id="output-panel"'), false);
   assert.equal(indexHtml.includes("/dlna.js"), false);
 
+  const styleCss = fs.readFileSync(path.join(staticDir, "style.css"), "utf8");
+  const lyricsRule = styleCss.match(/\.listening-lyrics\s*\{([^}]*)\}/);
+  assert(lyricsRule, "Expected .listening-lyrics rule in style.css");
+  assert.equal(lyricsRule[1].includes("scrollbar-width: none;"), true);
+  assert.equal(lyricsRule[1].includes("scrollbar-width: thin"), false);
+  assert.match(
+    styleCss,
+    /\.listening-lyrics::-webkit-scrollbar\s*\{[^}]*display:\s*none;/,
+  );
+
   const readyHandlers = docListeners.get("DOMContentLoaded") || [];
   assert.equal(readyHandlers.length, 1);
   await readyHandlers[0]();
