@@ -112,6 +112,10 @@ func (s *Server) correctMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 	move, err := s.scanner.stageTrackMove(r.Context(), current.Path, corrected)
 	if err != nil {
+		if errors.Is(err, errTrackChanged) {
+			apiError(w, http.StatusConflict, err.Error())
+			return
+		}
 		s.scanner.logger.Error("organize corrected metadata", "error", err)
 		apiError(w, 500, "无法移动到更正后的目录，原文件和标签已保留")
 		return
@@ -120,6 +124,10 @@ func (s *Server) correctMetadata(w http.ResponseWriter, r *http.Request) {
 		t, ok := st.Tracks[r.PathValue("id")]
 		if !ok {
 			return os.ErrNotExist
+		}
+		if t.File != current.Path || checkFileVersion(current.Path, move.original) != nil ||
+			(move.destination != current.Path && checkFileVersion(move.destination, move.target) != nil) {
+			return errTrackChanged
 		}
 		before := lyricsIdentity(t.Track)
 		body.apply(&t.Track)
@@ -133,13 +141,15 @@ func (s *Server) correctMetadata(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		move.rollback()
-	}
-	if err != nil {
+		if errors.Is(err, errTrackChanged) {
+			apiError(w, http.StatusConflict, err.Error())
+			return
+		}
 		s.scanner.logger.Error("save corrected metadata", "error", err)
 		apiError(w, 500, "无法保存更正信息")
 		return
 	}
-	if err := move.finish(); err != nil {
+	if err := move.finish(r.Context()); err != nil {
 		s.scanner.logger.Warn("remove old corrected track path", "error", err)
 	}
 	s.track(w, r)

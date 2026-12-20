@@ -489,16 +489,33 @@ func (s *Server) system(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) tracks(w http.ResponseWriter, r *http.Request) {
-	out, total, offset, limit, err := s.store.queryTracks(r.Context(), r.URL.Query())
+	query := r.URL.Query()
+	out, total, offset, limit, err := s.store.queryTracks(r.Context(), query)
+	if errors.Is(err, errInvalidCursor) {
+		apiError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err != nil {
 		s.logger.Error("query tracks", "error", err)
 		apiError(w, 500, "无法读取音乐库")
 		return
 	}
-	for i := range out {
-		out[i] = s.trackWithLRC(out[i])
+	response := map[string]any{"total": total, "offset": offset, "limit": limit}
+	if query.Has("cursor") {
+		next := ""
+		if len(out) > limit {
+			out = out[:limit]
+			next = nextTrackCursor(out[limit-1])
+		}
+		response["next_cursor"] = next
 	}
-	jsonResponse(w, 200, map[string]any{"items": out, "total": total, "offset": offset, "limit": limit})
+	if query.Get("include_lrc") != "false" {
+		for i := range out {
+			out[i] = s.trackWithLRC(out[i])
+		}
+	}
+	response["items"] = out
+	jsonResponse(w, 200, response)
 }
 
 func (s *Server) trackWithLRC(t Track) Track {
@@ -517,6 +534,10 @@ func (s *Server) track(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Query().Get("check_lyrics") == "true" && t.HasEmbeddedLyrics == nil {
 		if _, err := s.scanner.cacheEmbeddedLyrics(r.Context(), t); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, errTrackChanged) {
+				apiError(w, http.StatusConflict, err.Error())
+				return
+			}
 			apiError(w, 500, "无法检测音频标签，请检查文件或重新扫描")
 			return
 		}

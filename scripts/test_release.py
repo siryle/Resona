@@ -41,6 +41,23 @@ class FakeGitHub:
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_latest_image_uses_newest_published_version_across_pages(self):
+        api = FakeGitHub(False)
+
+        def item(tag, draft=False, prerelease=False):
+            return {"tag_name": tag, "draft": draft, "prerelease": prerelease}
+
+        first = [item("v1.2.9-99")] * 96 + [
+            item("v3.0.0-300", draft=True), item("v4.0.0-400", prerelease=True),
+            item("unrelated"), item("v1.2.10-100"),
+        ]
+        api.request = lambda method, path: first if path.endswith("=1") else [item("v1.2.10-101")]
+        with patch.object(release, "stem", return_value="1.2.9-99"):
+            self.assertEqual(release.latest_image_tag(api), "v1.2.10-101")
+        with patch.object(release, "stem", return_value="3.0.0-300"):
+            with self.assertRaisesRegex(RuntimeError, "not published"):
+                release.latest_image_tag(api)
+
     def test_prepare_skips_published_version_and_rejects_changed_commit_or_tag(self):
         api = FakeGitHub(False)
         outputs = release.prepare(api, "commit", "tag", "v" + release.stem())

@@ -2,6 +2,8 @@ package resona
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,8 +11,29 @@ import (
 )
 
 type trackMove struct {
-	source, destination string
-	created             []string
+	source, destination      string
+	original, target, lyrics os.FileInfo
+	digest                   string
+	created                  []copiedEntry
+}
+
+func checkFileVersion(path string, original os.FileInfo) error {
+	info, err := os.Lstat(path)
+	if err != nil || original == nil || !sameFileVersion(original, info) {
+		return errTrackChanged
+	}
+	return nil
+}
+
+func verifyAudio(ctx context.Context, path, id string, original os.FileInfo) error {
+	digest, _, err := hashFile(ctx, path)
+	if err != nil {
+		return err
+	}
+	if digest != id {
+		return errTrackChanged
+	}
+	return checkFileVersion(path, original)
 }
 
 // Stage complete files before publishing their new paths in the index.
@@ -24,6 +47,21 @@ func (s *Scanner) stageTrackMove(ctx context.Context, source string, t Track) (t
 	info, statErr := os.Lstat(source)
 	if err != nil || statErr != nil || !within(root, real) || !info.Mode().IsRegular() {
 		return move, errors.New("source is unavailable or outside its library")
+	}
+	move.original, move.digest = info, t.ID
+	if t.Library == "cloud" {
+		// STRM IDs describe the remote file, not the bytes of its local pointer.
+		if info.Size() > 8192 {
+			return move, errTrackChanged
+		}
+		data, err := os.ReadFile(source)
+		if err != nil || !strings.HasSuffix(strings.TrimSpace(string(data)), "/api/v1/tracks/"+t.ID+"/stream") {
+			return move, errTrackChanged
+		}
+		sum := sha256.Sum256(data)
+		move.digest = hex.EncodeToString(sum[:])
+	} else if err := verifyAudio(ctx, source, t.ID, info); err != nil {
+		return move, err
 	}
 	artist := t.AlbumArtist
 	if artist == "" {
@@ -54,36 +92,59 @@ func (s *Scanner) stageTrackMove(ctx context.Context, source string, t Track) (t
 		if err := os.Link(source, destination); err != nil {
 			return move, err
 		}
-		move.created = append(move.created, destination)
+		move.created = append(move.created, copiedEntry{destination, info})
 	}
 	move.destination = destination
+	move.target, err = os.Lstat(destination)
+	if err != nil || (!exists && !os.SameFile(info, move.target)) {
+		move.rollback()
+		return trackMove{}, errTrackChanged
+	}
 	if err := os.Chmod(destination, 0777); err != nil {
 		move.rollback()
 		return trackMove{}, err
 	}
-	sidecar := strings.TrimSuffix(destination, filepath.Ext(destination)) + ".lrc"
-	_, sidecarErr := os.Lstat(sidecar)
-	if err := s.copyLyrics(source, destination, root); err != nil {
+	move.lyrics, _ = os.Lstat(strings.TrimSuffix(source, filepath.Ext(source)) + ".lrc")
+	if err := s.copyLyrics(source, destination, root, &move); err != nil {
 		move.rollback()
 		return trackMove{}, err
-	}
-	if errors.Is(sidecarErr, os.ErrNotExist) {
-		move.created = append(move.created, sidecar)
 	}
 	return move, nil
 }
 
 func (m trackMove) rollback() {
-	for _, path := range m.created {
-		_ = os.Remove(path)
+	for _, entry := range m.created {
+		if checkFileVersion(entry.rel, entry.info) == nil {
+			_ = os.Remove(entry.rel)
+		}
 	}
 }
 
-func (m trackMove) finish() error {
+func (m trackMove) finish(ctx context.Context) error {
 	if m.source == m.destination {
 		return nil
 	}
+	if err := verifyAudio(ctx, m.source, m.digest, m.original); err != nil {
+		return err
+	}
+	if err := checkFileVersion(m.destination, m.target); err != nil {
+		return err
+	}
+	if !os.SameFile(m.original, m.target) {
+		if err := verifyAudio(ctx, m.destination, m.digest, m.target); err != nil {
+			return err
+		}
+	}
+	if err := checkFileVersion(m.source, m.original); err != nil {
+		return err
+	}
 	if err := os.Remove(m.source); err != nil {
+		return err
+	}
+	if m.lyrics == nil {
+		return nil
+	}
+	if err := checkFileVersion(strings.TrimSuffix(m.source, filepath.Ext(m.source))+".lrc", m.lyrics); err != nil {
 		return err
 	}
 	return removeUnusedLyrics(m.source, m.destination)

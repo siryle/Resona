@@ -46,6 +46,7 @@ struct Artist: Decodable, Identifiable {
 struct Page<T: Decodable>: Decodable {
     let items: [T]
     let total: Int?
+    let nextCursor: String?
 }
 
 struct Session: Codable {
@@ -351,14 +352,23 @@ final class LibraryModel: ObservableObject {
         defer { if generation == refreshGeneration { busy = false } }
         do {
             var all: [Track] = []
+            var cursor = ""
+            var offset = 0
+            var seen = Set<String>()
             while true {
-                let data = try await request("tracks?limit=500&offset=\(all.count)&library=\(scope)")
+                let data = try await request("tracks?limit=500&offset=\(offset)&library=\(scope)&cursor=\(cursor)&include_lrc=false")
                 let page = try decoder.decode(Page<Track>.self, from: data)
                 guard generation == refreshGeneration, session?.token == current.token, libraryScope == scope else { return }
-                all += page.items
+                offset += page.items.count
+                all += page.items.filter { seen.insert($0.id).inserted }
                 tracks = all
                 offline = false
-                if page.items.isEmpty || all.count >= (page.total ?? all.count) { break }
+                if page.items.isEmpty { break }
+                if let next = page.nextCursor {
+                    if next.isEmpty { break }
+                    guard next != cursor else { throw APIError.message("歌曲分页未前进，请刷新后重试") }
+                    cursor = next
+                } else if offset >= (page.total ?? offset) { break }
             }
             async let albumRequest = request("albums?library=\(scope)")
             async let artistRequest = request("artists?library=\(scope)")

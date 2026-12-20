@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 type Scanner struct {
@@ -103,15 +104,18 @@ func safeComponent(s string) string {
 		}
 		return r
 	}, s)
-	runes := []rune(strings.Trim(s, " ."))
-	// Stay below common 255-byte filesystem component limits with multibyte tags.
-	for len(string(runes)) > 120 {
-		runes = runes[:len(runes)-1]
-	}
-	if len(runes) == 0 {
+	s = strings.Trim(s, " .")
+	if s == "" {
 		return "Unknown"
 	}
-	return string(runes)
+	if len(s) <= 120 {
+		return s
+	}
+	end := 120
+	for !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 func hashFile(ctx context.Context, path string) (string, int64, error) {
@@ -213,11 +217,6 @@ func (s *Scanner) trackDestination(ctx context.Context, dir string, t Track) (st
 	return "", false, errors.New("destination exists with different content")
 }
 
-func (s *Scanner) renameTrack(ctx context.Context, src string, t Track) (string, error) {
-	move, err := s.stageTrackMove(ctx, src, t)
-	return move.destination, err
-}
-
 func (s *Scanner) extractArtwork(ctx context.Context, src, id string) string {
 	return s.extractArt(ctx, src, id, "", false)
 }
@@ -288,7 +287,7 @@ func (s *Scanner) onlineArtwork(ctx context.Context, t Track) string {
 	return "/api/v1/tracks/" + t.ID + "/cover"
 }
 
-func (s *Scanner) copyLyrics(src, dest, root string) error {
+func (s *Scanner) copyLyrics(src, dest, root string, move *trackMove) error {
 	path := strings.TrimSuffix(src, filepath.Ext(src)) + ".lrc"
 	real, err := filepath.EvalSymlinks(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -335,12 +334,18 @@ func (s *Scanner) copyLyrics(src, dest, root string) error {
 	if err == nil && musicDestination {
 		err = f.Chmod(0777)
 	}
-	closeErr := f.Close()
+	created, statErr := f.Stat()
+	err = errors.Join(err, statErr, f.Close())
 	if err != nil {
-		os.Remove(path)
+		if checkFileVersion(path, created) == nil {
+			_ = os.Remove(path)
+		}
 		return err
 	}
-	return closeErr
+	if move != nil {
+		move.created = append(move.created, copiedEntry{path, created})
+	}
+	return nil
 }
 
 func removeUnusedLyrics(path, dest string) error {
@@ -380,7 +385,7 @@ func (s *Scanner) removeImportedSource(ctx context.Context, root, path, sourceID
 	if err != nil || destID != track.ID {
 		return errors.New("destination verification failed; original retained")
 	}
-	if err := s.copyLyrics(path, track.Path, root); err != nil {
+	if err := s.copyLyrics(path, track.Path, root, nil); err != nil {
 		return err
 	}
 	id, _, err := hashFile(ctx, path)
@@ -401,6 +406,9 @@ func (s *Scanner) removeImportedSource(ctx context.Context, root, path, sourceID
 func (s *Scanner) run(ctx context.Context, j Job, importRoots ...string) {
 	sources := s.store.SourceSettings()
 	seen := map[string]bool{}
+	// Reconcile only paths we positively identified. A failed probe or
+	// unavailable mount must never evict a previously indexed recording.
+	indexed := make(map[string]string)
 	lyricsAttempted := map[string]bool{}
 	dirtyFrom := len(j.Items)
 	markItems := func(index int) {
@@ -546,11 +554,23 @@ func (s *Scanner) run(ctx context.Context, j Job, importRoots ...string) {
 			if found {
 				detail.TrackID = existing.ID
 				describe(existing)
-				if _, err := os.Stat(existing.Path); err == nil && (existing.ID != id || !j.Rescrape || seen[id]) {
+				info, statErr := os.Stat(existing.Path)
+				matches := statErr == nil
+				if matches && root == s.config.LibraryDir {
+					if existing.Path == path {
+						matches = existing.ID == id && checkFileVersion(path, original) == nil
+					} else if indexed[existing.Path] != existing.ID {
+						matches = verifyAudio(ctx, existing.Path, existing.ID, info) == nil
+					}
+				}
+				if matches && (existing.ID != id || !j.Rescrape || seen[id]) {
 					j.Skipped++
 					describe(existing)
 					detail.TrackID, detail.State, detail.Message = existing.ID, "skipped", "文件内容相同，保留已有曲目"
 					existing = fillLyrics(existing)
+					if root == s.config.LibraryDir {
+						indexed[path] = existing.ID
+					}
 					detail.TrackID = existing.ID
 					if !j.IndexOnly && detail.State != "failed" && root != s.config.LibraryDir {
 						if err := s.removeImportedSource(ctx, root, path, id, original, existing); err != nil {
@@ -600,12 +620,13 @@ func (s *Scanner) run(ctx context.Context, j Job, importRoots ...string) {
 				if duplicate, ok, err := s.store.duplicateTrack(t); err != nil {
 					reportItem(err)
 					return nil
-				} else if ok {
+				} else if ok && duplicate.Path != path {
 					j.Skipped++
 					detail.TrackID, detail.State, detail.Message = duplicate.ID, "skipped", "同一音乐库已有同名同歌手歌曲，保留来源文件"
 					return nil
 				}
 			}
+			var move trackMove
 			dest := path
 			if root != s.config.LibraryDir {
 				j.Phase = "整理 · " + t.Title
@@ -614,11 +635,12 @@ func (s *Scanner) run(ctx context.Context, j Job, importRoots ...string) {
 					reportItem(fmt.Errorf("%s: %w", entry.Name(), err))
 					return nil
 				}
-				if err := s.copyLyrics(path, dest, root); err != nil {
+				if err := s.copyLyrics(path, dest, root, nil); err != nil {
 					reportItem(fmt.Errorf("%s: %w", entry.Name(), err))
 				}
 			} else if j.Rescrape {
-				dest, err = s.renameTrack(ctx, path, t)
+				move, err = s.stageTrackMove(ctx, path, t)
+				dest = move.destination
 				if err != nil {
 					reportItem(fmt.Errorf("%s: %w", entry.Name(), err))
 					return nil
@@ -638,6 +660,20 @@ func (s *Scanner) run(ctx context.Context, j Job, importRoots ...string) {
 			}
 			if t.Artwork == "" && s.config.Scrape && !j.IndexOnly {
 				t.Artwork = s.onlineArtwork(ctx, t)
+			}
+			if root == s.config.LibraryDir {
+				if err := checkFileVersion(path, original); err != nil {
+					move.rollback()
+					reportItem(err)
+					return nil
+				}
+				if dest != path {
+					if err := checkFileVersion(dest, move.target); err != nil {
+						move.rollback()
+						reportItem(err)
+						return nil
+					}
+				}
 			}
 			err = s.store.updateEntry(id, func(st *libraryState) error {
 				var lyrics *SavedLyrics
@@ -660,20 +696,19 @@ func (s *Scanner) run(ctx context.Context, j Job, importRoots ...string) {
 				return nil
 			})
 			if err != nil {
+				move.rollback()
 				reportItem(err)
 				return nil
 			}
 			j.Imported++
-			if root == s.config.LibraryDir && dest != path {
-				// Publish the new index first so a failed rename never loses the only indexed copy.
-				if err := os.Remove(path); err != nil {
-					reportItem(fmt.Errorf("%s: 旧文件清理失败 (%w)", entry.Name(), err))
-				} else if err := removeUnusedLyrics(path, dest); err != nil {
-					reportItem(fmt.Errorf("%s: 旧歌词清理失败 (%w)", entry.Name(), err))
-				}
+			if err := move.finish(ctx); err != nil {
+				reportItem(fmt.Errorf("%s: 旧文件清理失败 (%w)", entry.Name(), err))
 			}
 			t, _ = s.store.Track(id)
 			t = fillLyrics(t)
+			if root == s.config.LibraryDir {
+				indexed[dest] = t.ID
+			}
 			if detail.Message == "" && root != s.config.LibraryDir {
 				if err := s.removeImportedSource(ctx, root, path, id, original, t); err != nil {
 					reportItem(fmt.Errorf("%s: 来源文件清理失败 (%w)", entry.Name(), err))
@@ -714,9 +749,16 @@ func (s *Scanner) run(ctx context.Context, j Job, importRoots ...string) {
 		}
 	}
 	s.store.mu.RUnlock()
+	stale := func(id, path string) bool {
+		if current := indexed[path]; current != "" {
+			return current != id
+		}
+		_, err := os.Stat(path)
+		return errors.Is(err, os.ErrNotExist)
+	}
 	var missing []string
 	for _, entry := range local {
-		if _, err := os.Stat(entry.file); errors.Is(err, os.ErrNotExist) {
+		if stale(entry.id, entry.file) {
 			missing = append(missing, entry.id)
 		}
 	}
@@ -725,10 +767,8 @@ func (s *Scanner) run(ctx context.Context, j Job, importRoots ...string) {
 	}
 	if err := s.store.update(func(st *libraryState) error {
 		for _, id := range missing {
-			if t, ok := st.Tracks[id]; ok && t.Remote == nil {
-				if _, err := os.Stat(t.File); errors.Is(err, os.ErrNotExist) {
-					delete(st.Tracks, id)
-				}
+			if t, ok := st.Tracks[id]; ok && t.Remote == nil && stale(id, t.File) {
+				delete(st.Tracks, id)
 			}
 		}
 		return nil

@@ -467,17 +467,9 @@ func (s *Server) operateFileWithCopyOption(ctx context.Context, body fileOperati
 			return errors.New("目标已存在，已保留原文件，请使用其他名称")
 		}
 	}
-	sameRoot := false
-	if action != "delete" && !forceCopy {
-		originalInfo, statErr := source.Lstat(path)
-		parentInfo, parentErr := target.Stat(filepath.Dir(dest))
-		if statErr != nil || parentErr != nil {
-			return errors.New("无法读取来源或目标目录")
-		}
-		originalStat, okSource := originalInfo.Sys().(*syscall.Stat_t)
-		parentStat, okTarget := parentInfo.Sys().(*syscall.Stat_t)
-		sameRoot = sourceDir == targetDir && okSource && okTarget && originalStat.Dev == parentStat.Dev
-	}
+	// Try a native rename first. A mount boundary reports EXDEV and retries via copy.
+	sameRoot := action != "copy" && sourceDir == targetDir && !forceCopy
+	var copied copyManifest
 	// Journal the hidden copy before writing any bytes; publish only complete entries.
 	hidden := filepath.Join(filepath.Dir(path), ".resona-files-"+randomID(12))
 	copyStage := ""
@@ -488,8 +480,7 @@ func (s *Server) operateFileWithCopyOption(ctx context.Context, body fileOperati
 		if err := atomicJSON(s.fileJournal(), pending); err != nil {
 			return err
 		}
-		budget := 10000
-		if err := copyManaged(ctx, source, path, target, copyStage, &budget); err != nil {
+		if err := copied.copy(ctx, source, path, target, copyStage, "."); err != nil {
 			return errors.Join(err, s.recoverFileOperation())
 		}
 		if err := s.destinationPermissions(filepath.Join(targetDir, copyStage)); err != nil {
@@ -543,6 +534,11 @@ func (s *Server) operateFileWithCopyOption(ctx context.Context, body fileOperati
 			return err
 		}
 		moved = true
+		if copyStage != "" {
+			if err := copied.verify(source, hidden); err != nil {
+				return err
+			}
+		}
 		removed := make(map[string]bool)
 		for id, disk := range st.Tracks {
 			if !within(from, disk.File) {
@@ -601,7 +597,11 @@ func (s *Server) operateFileWithCopyOption(ctx context.Context, body fileOperati
 	if err := os.Remove(s.fileJournal()); err != nil {
 		return errors.New("文件操作已保存，但恢复记录未能清理，请检查数据目录权限")
 	}
-	if action != "copy" && (action == "delete" || !sameRoot) {
+	if action != "copy" && copyStage != "" {
+		if err := copied.remove(source, hidden); err != nil {
+			return fmt.Errorf("移动已保存，来源有变化或无法清理，请检查 %s: %w", hidden, err)
+		}
+	} else if action == "delete" {
 		if err := source.RemoveAll(hidden); err != nil {
 			return errors.New("索引已更新；旧文件清理未完成，请检查目录权限")
 		}
@@ -609,9 +609,66 @@ func (s *Server) operateFileWithCopyOption(ctx context.Context, body fileOperati
 	return nil
 }
 
-func copyManaged(ctx context.Context, source *os.Root, path string, target *os.Root, dest string, budget *int) (err error) {
-	*budget--
-	if *budget < 0 {
+type copiedEntry struct {
+	rel  string
+	info os.FileInfo
+}
+
+type copyManifest []copiedEntry
+
+func sameFileVersion(before, after os.FileInfo) bool {
+	return os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
+}
+
+// Verify the detached source before committing the move. Walk in the same
+// lexical order as ReadDir so additions and removals are both detected.
+func (m copyManifest) verify(root *os.Root, hidden string) error {
+	changed := errors.New("复制过程中来源发生变化，已取消移动")
+	i := 0
+	err := fs.WalkDir(root.FS(), filepath.ToSlash(hidden), func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if i >= len(m) || filepath.FromSlash(name) != filepath.Join(hidden, m[i].rel) {
+			return changed
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !sameFileVersion(m[i].info, info) {
+			return changed
+		}
+		i++
+		return nil
+	})
+	if err == nil && i != len(m) {
+		return changed
+	}
+	return err
+}
+
+// Never recursively remove a moved source. An unexpected child must survive.
+func (m copyManifest) remove(root *os.Root, hidden string) error {
+	for i := len(m) - 1; i >= 0; i-- {
+		name := filepath.Join(hidden, m[i].rel)
+		info, err := root.Lstat(name)
+		if err != nil {
+			return err
+		}
+		before := m[i].info
+		if !os.SameFile(before, info) || (!before.IsDir() && !sameFileVersion(before, info)) {
+			return errors.New("来源文件已变化")
+		}
+		if err := root.Remove(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *copyManifest) copy(ctx context.Context, source *os.Root, path string, target *os.Root, dest, rel string) (err error) {
+	if len(*m) >= 10000 {
 		return errors.New("单次复制超过 10000 个文件，请分批操作")
 	}
 	if err := ctx.Err(); err != nil {
@@ -621,6 +678,7 @@ func copyManaged(ctx context.Context, source *os.Root, path string, target *os.R
 	if err != nil {
 		return err
 	}
+	*m = append(*m, copiedEntry{rel, info})
 	if info.Mode()&os.ModeSymlink != 0 {
 		link, err := source.Readlink(path)
 		if err != nil {
@@ -644,7 +702,7 @@ func copyManaged(ctx context.Context, source *os.Root, path string, target *os.R
 			return readErr
 		}
 		for _, entry := range entries {
-			if err = copyManaged(ctx, source, filepath.Join(path, entry.Name()), target, filepath.Join(dest, entry.Name()), budget); err != nil {
+			if err = m.copy(ctx, source, filepath.Join(path, entry.Name()), target, filepath.Join(dest, entry.Name()), filepath.Join(rel, entry.Name())); err != nil {
 				return err
 			}
 		}
@@ -655,12 +713,19 @@ func copyManaged(ctx context.Context, source *os.Root, path string, target *os.R
 		return err
 	}
 	defer in.Close()
+	opened, err := in.Stat()
+	if err != nil || !sameFileVersion(info, opened) {
+		return errors.New("来源文件已变化")
+	}
 	out, err := target.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0640)
 	if err != nil {
 		return err
 	}
 	created = true
-	_, err = io.Copy(out, &contextReader{ctx, in})
+	n, err := io.Copy(out, &contextReader{ctx, in})
+	if err == nil && n != info.Size() {
+		err = errors.New("来源文件大小已变化")
+	}
 	if err == nil {
 		err = out.Sync()
 	}

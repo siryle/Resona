@@ -885,7 +885,7 @@ func (c *Cloud115) publish(item CloudItem, t Track) error {
 		move.rollback()
 		return err
 	}
-	if err := move.finish(); err != nil {
+	if err := move.finish(c.server.ctx); err != nil {
 		c.server.logger.Warn("remove old STRM path", "error", err)
 	}
 	return nil

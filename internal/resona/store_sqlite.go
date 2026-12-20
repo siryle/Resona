@@ -14,6 +14,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+const trackTimeFormat = "2006-01-02T15:04:05.000000000Z"
+
 const librarySchema = `
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS tracks (
@@ -72,7 +74,11 @@ func openDatabase(dir string) (_ *Store, err error) {
 	if err != nil {
 		return nil, err
 	}
-	u := url.URL{Scheme: "file", Path: path}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	u := url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(absolute), "/")}
 	q := url.Values{"_pragma": {"foreign_keys(1)", "busy_timeout(5000)", "synchronous(FULL)"}}
 	db, err := sql.Open("sqlite", u.String()+"?"+q.Encode())
 	if err != nil {
@@ -231,7 +237,7 @@ album_artist=excluded.album_artist, disc=excluded.disc, number=excluded.number,
 title_key=excluded.title_key, artist_key=excluded.artist_key, search=excluded.search,
 unavailable=excluded.unavailable, metadata_source=excluded.metadata_source, visible=excluded.visible,
 size=excluded.size, duration=excluded.duration, data=excluded.data`,
-		payload, id, t.Library, t.AddedAt.UTC().Format("2006-01-02T15:04:05.000000000Z"),
+		payload, id, t.Library, t.AddedAt.UTC().Format(trackTimeFormat),
 		t.Favorite, albumID(t), t.Artist, t.AlbumArtist, t.Disc, t.Number,
 		trackKey(t.Title), trackKey(t.Artist), strings.ToLower(t.Title+" "+t.Artist+" "+t.Album),
 		t.Unavailable, t.MetadataSource, visible, t.Size, t.Duration); err != nil {

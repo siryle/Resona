@@ -713,7 +713,9 @@ async function loadTracks(append) {
   const generation = ++state.request;
   const params = new URLSearchParams({
     limit: "100",
-    offset: append ? String(state.tracks.length) : "0",
+    offset: append ? String(state.trackOffset) : "0",
+    cursor: append ? state.trackCursor || "" : "",
+    include_lrc: String(state.view === "manage"),
     search: $("search").value.trim(),
     library: state.library,
   });
@@ -724,7 +726,9 @@ async function loadTracks(append) {
   try {
     const data = await api("/tracks?" + params);
     if (generation !== state.request || !state.user) return;
-    state.tracks = append ? state.tracks.concat(data.items) : data.items;
+    state.trackCursor = data.next_cursor;
+    state.trackOffset = (append ? state.trackOffset : 0) + data.items.length;
+    state.tracks = ResonaPlayback.appendUnique(append ? state.tracks : [], data.items);
     state.total = data.total;
     renderBulkControls();
     $("library-title").textContent =
@@ -740,7 +744,9 @@ async function loadTracks(append) {
     renderTracks();
     if (state.view === "manage")
       refreshEmbeddedBadges(state.tracks, generation);
-    $("load-more").hidden = state.tracks.length >= data.total;
+    $("load-more").hidden = data.next_cursor == null
+      ? state.trackOffset >= data.total
+      : !data.next_cursor;
   } finally {
     $("load-more").disabled = false;
   }
@@ -2377,15 +2383,24 @@ async function bulkAction(action, entireLibrary = false) {
       if (!entireLibrary)
         for (const key of ["album", "artist"])
           if (state.filter[key]) params.set(key, state.filter[key]);
-      let total;
-      do {
+      params.set("include_lrc", "false");
+      let cursor = "";
+      while (true) {
+        params.set("cursor", cursor);
         params.set("offset", String(items.length));
         const page = await api("/tracks?" + params);
         if (!valid()) return;
-        total = page.total;
         if (!page.items.length) break;
         items.push(...page.items);
-      } while (items.length < total);
+        if (page.next_cursor == null) {
+          if (items.length >= page.total) break;
+        } else {
+          if (!page.next_cursor) break;
+          if (page.next_cursor === cursor) throw new Error("歌曲分页未前进，请刷新后重试");
+          cursor = page.next_cursor;
+        }
+      }
+      items = ResonaPlayback.appendUnique([], items);
     }
     if (!valid()) return;
     if (!items.length) return toast("没有可播放的歌曲。");

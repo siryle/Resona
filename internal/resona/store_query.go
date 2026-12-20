@@ -3,10 +3,12 @@ package resona
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/url"
 	"strings"
+	"time"
 )
 
 func (s *Store) findTrack(query string, args ...any) (Track, bool, error) {
@@ -51,6 +53,21 @@ func trackFilter(query url.Values) (string, []any) {
 	return where, args
 }
 
+// The cursor carries every sort key so deleting the last row of a page
+// cannot move the starting point of the next page.
+type trackCursor struct {
+	AddedAt      time.Time
+	ID           string
+	Disc, Number int
+}
+
+var errInvalidCursor = errors.New("无效的歌曲分页游标")
+
+func nextTrackCursor(t Track) string {
+	data, _ := json.Marshal(trackCursor{t.AddedAt, t.ID, t.Disc, t.Number})
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
 func (s *Store) queryTracks(ctx context.Context, query url.Values) ([]Track, int, int, int, error) {
 	where, args := trackFilter(query)
 	offset := parsePositive(query.Get("offset"), 0)
@@ -69,8 +86,27 @@ func (s *Store) queryTracks(ctx context.Context, query url.Values) ([]Track, int
 	if query.Get("album") != "" {
 		order = "disc,number," + order
 	}
+	fetch := limit
+	if query.Has("cursor") {
+		offset, fetch = 0, limit+1
+		if value := query.Get("cursor"); value != "" {
+			var cursor trackCursor
+			raw, err := base64.RawURLEncoding.DecodeString(value)
+			if err != nil || json.Unmarshal(raw, &cursor) != nil || cursor.ID == "" {
+				return nil, 0, 0, 0, errInvalidCursor
+			}
+			after := "(added_at < ? OR (added_at = ? AND id > ?))"
+			if query.Get("album") != "" {
+				after = "((disc,number) > (?,?) OR ((disc,number) = (?,?) AND " + after + "))"
+				args = append(args, cursor.Disc, cursor.Number, cursor.Disc, cursor.Number)
+			}
+			stamp := cursor.AddedAt.UTC().Format(trackTimeFormat)
+			where += " AND " + after
+			args = append(args, stamp, stamp, cursor.ID)
+		}
+	}
 	rows, err := tx.QueryContext(ctx, "SELECT data FROM tracks WHERE "+where+" ORDER BY "+order+" LIMIT ? OFFSET ?",
-		append(args, limit, offset)...)
+		append(args, fetch, offset)...)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}

@@ -252,21 +252,27 @@ func (s *Scanner) cacheEmbeddedLyrics(ctx context.Context, t Track) (*SavedLyric
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, os.ErrNotExist
 	}
+	if err := verifyAudio(ctx, path, t.ID, info); err != nil {
+		return nil, err
+	}
 	metadata, err := readMetadata(ctx, path)
 	if err != nil {
 		return nil, os.ErrNotExist
 	}
+	if err := verifyAudio(ctx, path, t.ID, info); err != nil {
+		return nil, err
+	}
 	embedded, _ := makeLyrics(metadata.TagLyrics, "embedded")
 	if err := s.store.updateEntry(t.ID, func(st *libraryState) error {
 		current, ok := st.Tracks[t.ID]
-		if !ok || current.File != t.Path {
+		if !ok || current.File != t.Path || checkFileVersion(path, info) != nil {
 			return errTrackChanged
 		}
 		current.EmbeddedLyrics, current.EmbeddedChecked = embedded, true
 		st.Tracks[t.ID] = current
 		return nil
 	}); err != nil {
-		s.logger.Info("cache embedded lyrics", "error", err)
+		return nil, err
 	}
 	if embedded != nil {
 		return embedded, nil

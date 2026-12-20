@@ -111,6 +111,8 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
       offline = true,
       playing = false,
       opening = false;
+  String _trackCursor = '';
+  int _trackOffset = 0;
   int total = 0, _request = 0, _playRequest = 0;
   Duration position = Duration.zero, duration = Duration.zero;
   String lyricText = '';
@@ -574,16 +576,30 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
         final data = await api!.json(
           'GET',
           'tracks',
-          query: {..._trackQuery, 'offset': more ? '${tracks.length}' : '0'},
+          query: {
+            ..._trackQuery,
+            'offset': more ? '$_trackOffset' : '0',
+            'cursor': more ? _trackCursor : '',
+          },
         );
         if (request != _request) return;
+        final items = data['items'] as List;
+        final next = data['next_cursor'] as String?;
+        _trackOffset = (more ? _trackOffset : 0) + items.length;
+        _trackCursor = next ?? '';
+        final seen = more ? tracks.map((t) => t.id).toSet() : <String>{};
         tracks = [
           if (more) ...tracks,
-          ...(data['items'] as List).map(
-            (e) => Track(Map<String, dynamic>.from(e as Map)),
-          ),
+          ...items
+              .map((e) => Track(Map<String, dynamic>.from(e as Map)))
+              .where((t) => seen.add(t.id)),
         ];
-        total = data['total'] as int? ?? tracks.length;
+        final count = data['total'] as int? ?? tracks.length;
+        if (next == null) {
+          total = tracks.length + max(0, count - _trackOffset);
+        } else {
+          total = next.isEmpty ? tracks.length : max(count, tracks.length + 1);
+        }
       }
     } catch (e) {
       if (request == _request) {
@@ -642,23 +658,29 @@ class MusicController extends ChangeNotifier with WidgetsBindingObserver {
         all.addAll(tracks);
       } else {
         var offset = 0;
+        var cursor = '';
         while (true) {
           final data = await activeAPI!.json(
             'GET',
             'tracks',
-            query: {...query, 'offset': '$offset'},
+            query: {...query, 'offset': '$offset', 'cursor': cursor},
           );
           if (!isCurrent()) return;
           final page = (data['items'] as List)
               .map((e) => Track(Map<String, dynamic>.from(e as Map)))
               .toList();
           final count = data['total'] as int;
-          if (page.isEmpty && offset < count) {
+          final next = data['next_cursor'] as String?;
+          if (next != null && next.isNotEmpty && next == cursor) {
+            throw const APIException('歌曲分页未前进，请刷新后重试。');
+          }
+          if (page.isEmpty && (next == null ? offset < count : next.isNotEmpty)) {
             throw const APIException('歌曲列表不完整，请刷新后重试。');
           }
           all.addAll(page);
           offset += page.length;
-          if (offset >= count) break;
+          if (next == null ? offset >= count : next.isEmpty) break;
+          cursor = next ?? '';
         }
       }
       if (!isCurrent() || busy || all.isEmpty) return;

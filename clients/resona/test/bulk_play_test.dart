@@ -27,6 +27,7 @@ void main() {
   late List<Map<String, String>> queries;
   int failOffset = -1;
   bool emptyPage = false;
+  bool useCursor = false;
   Completer<void>? pageStarted;
   Completer<void>? releasePage;
   setUp(() async {
@@ -36,6 +37,7 @@ void main() {
     queries = [];
     failOffset = -1;
     emptyPage = false;
+    useCursor = false;
     pageStarted = null;
     releasePage = null;
     c = BulkController()
@@ -71,7 +73,9 @@ void main() {
             'items': offset == failOffset
                 ? []
                 : songs.skip(offset).take(100).toList(),
-            'total': songs.length,
+            'total': useCursor ? 99 : songs.length,
+            if (useCursor)
+              'next_cursor': offset < 200 ? 'page-$offset' : '',
           }),
         );
       }
@@ -81,6 +85,13 @@ void main() {
   tearDown(() async {
     c.dispose();
     await server.close(force: true);
+  });
+
+  test('bulk play follows cursors even if total changes', () async {
+    useCursor = true;
+    await c.playAll();
+    expect(queries.map((q) => q['cursor']), ['', 'page-0', 'page-100']);
+    expect(c.queue.length, 250);
   });
 
   test('sequential playback stays put at either end', () async {

@@ -17,12 +17,17 @@ import (
 
 func addTestTrack(t *testing.T, s *Server) Track {
 	t.Helper()
-	track := Track{ID: strings.Repeat("a", 64), Title: "青花瓷", Artist: "周杰伦", AlbumArtist: "周杰伦",
+	track := Track{Title: "青花瓷", Artist: "周杰伦", AlbumArtist: "周杰伦",
 		Album: "我很忙", Duration: 239, Format: "mp3", Favorite: true, AddedAt: time.Now().UTC()}
 	path := filepath.Join(s.config.LibraryDir, "song.mp3")
 	if err := os.WriteFile(path, []byte("unchanged audio"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	id, size, err := hashFile(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	track.ID, track.Size = id, size
 	if err := s.store.update(func(st *libraryState) error {
 		st.Tracks[track.ID] = DiskTrack{Track: track, File: path}
 		return nil
@@ -61,6 +66,7 @@ func TestMetadataCorrectionValidationPersistenceAndPrivacy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer reopened.Close()
 	updated, _ := reopened.Track(track.ID)
 	if updated.Title != "Corrected" || updated.AlbumArtist != "Artist" || !updated.MetadataLocked ||
 		!updated.Favorite || updated.Duration != track.Duration || !updated.AddedAt.Equal(track.AddedAt) || updated.Path != filepath.Join(s.config.LibraryDir, "Artist", "Album", "Corrected-Artist.mp3") {

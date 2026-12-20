@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import struct
 import tarfile
 import subprocess
@@ -308,13 +309,37 @@ def publish(api, commit, files):
     print("Release:", release["html_url"], flush=True)
 
 
+def latest_image_tag(api):
+    # Re-read published releases under the shared promotion lock. An older
+    # workflow can finish after a newer release has already been promoted.
+    versions = {}
+    page = 1
+    while True:
+        releases = api.request("GET", f"/releases?per_page=100&page={page}")
+        for item in releases:
+            tag = item["tag_name"]
+            match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)", tag)
+            if match and not item["draft"] and not item["prerelease"]:
+                versions[tuple(map(int, match.groups()))] = tag
+        if len(releases) < 100:
+            break
+        page += 1
+    if "v" + stem() not in versions.values():
+        raise RuntimeError("This release is not published yet")
+    return versions[max(versions)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prepare", action="store_true")
+    mode.add_argument("--latest-image-tag", action="store_true")
     mode.add_argument("--verify-only", action="store_true")
     parser.add_argument("--directory", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
+    if args.latest_image_tag:
+        print(latest_image_tag(GitHub(os.environ["GITHUB_REPOSITORY"])))
+        return
     if args.prepare:
         api = GitHub(os.environ["GITHUB_REPOSITORY"])
         outputs = prepare(api, os.environ["GITHUB_SHA"], os.environ["GITHUB_REF_TYPE"], os.environ["GITHUB_REF_NAME"],
