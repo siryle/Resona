@@ -1139,7 +1139,7 @@ struct NowPlayingLyricsView: View {
                     }
                 }.frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 30)
             }
-            .scrollIndicators(.hidden)
+            .scrollIndicators(.never)
             .contentShape(Rectangle())
             .onTapGesture(perform: onTap)
             .accessibilityAction(named: Text("返回唱片")) { onTap() }

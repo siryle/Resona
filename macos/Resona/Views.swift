@@ -600,8 +600,9 @@ struct ListeningView: View {
                                 }.buttonStyle(.plain).id(line.id)
                             }
                         }.padding(.vertical, 100).frame(maxWidth: .infinity, alignment: .leading)
+                            .background(HiddenScrollbars())
                     }
-                    .scrollIndicators(.hidden)
+                    .scrollIndicators(.never)
                     .task(id: player.lyrics) {
                         await Task.yield()
                         if let value = active { proxy.scrollTo(value, anchor: .center) }
@@ -612,6 +613,42 @@ struct ListeningView: View {
                 }.frame(maxWidth: .infinity)
             }.padding(40).frame(width: geometry.size.width, height: geometry.size.height)
         }.background(LinearGradient(colors: [Theme.listeningStart, Theme.paper, Theme.listeningEnd], startPoint: .topLeading, endPoint: .bottomTrailing))
+    }
+}
+
+private struct HiddenScrollbars: NSViewRepresentable {
+    final class ProbeView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            hide()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            hide()
+        }
+
+        override func layout() {
+            super.layout()
+            hide()
+        }
+
+        func hide() {
+            guard let scrollView = enclosingScrollView else { return }
+            if scrollView.hasVerticalScroller { scrollView.hasVerticalScroller = false }
+            if scrollView.hasHorizontalScroller { scrollView.hasHorizontalScroller = false }
+            scrollView.verticalScroller?.isHidden = true
+            scrollView.horizontalScroller?.isHidden = true
+        }
+    }
+
+    func makeNSView(context: Context) -> ProbeView { ProbeView() }
+
+    func updateNSView(_ view: ProbeView, context: Context) {
+        view.hide()
+        Task { @MainActor [weak view] in view?.hide() }
     }
 }
 

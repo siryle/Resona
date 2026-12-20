@@ -672,17 +672,20 @@ struct DesktopTests {
         player.lyrics = Lyrics.parse(timedLyrics)
         player.position = 6
         player.expanded = true
-        settle()
         func collectScrollViews(_ view: NSView) -> [NSScrollView] {
             var found: [NSScrollView] = []
             if let scrollView = view as? NSScrollView { found.append(scrollView) }
             for child in view.subviews { found.append(contentsOf: collectScrollViews(child)) }
             return found
         }
+        settle(until: {
+            let views = collectScrollViews(main.contentView!)
+            return !views.isEmpty && views.allSatisfy { !$0.hasVerticalScroller && !$0.hasHorizontalScroller }
+        })
         let listeningScrollViews = collectScrollViews(main.contentView!)
         assert(!listeningScrollViews.isEmpty, "Listening view must render a scroll view for lyrics")
         assert(listeningScrollViews.allSatisfy { !$0.hasVerticalScroller && !$0.hasHorizontalScroller },
-               "Listening lyrics scroll view must hide scrollbars during playback")
+               "Listening lyrics scroll view must hide scrollbars during playback: \(listeningScrollViews.map { ($0.hasVerticalScroller, $0.hasHorizontalScroller) })")
         player.lyrics = savedLyrics
         player.position = savedPosition
         settle()
